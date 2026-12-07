@@ -101,11 +101,13 @@ settle without advancing it ahead of the measurements.
 `warp_mujoco`, omitted `integrator` and `solver` settings use `implicitfast`
 and `newton`, preserving the previous sysID behavior even when the USD authors
 different options. Explicit settings override these defaults; YAML `null`
-delegates that option to Newton, which uses the USD/model value when available.
+delegates that option to Newton, which uses the USD/model value when available
+(except `use_mujoco_contacts` and `update_data_interval`, which reject `null`
+as described below).
 Other omitted settings use Newton's defaults and USD/model values. Unknown
 constructor parameters are errors, so typos or options missing from the installed
-Newton version stop the run before fitting. Arguments supplied by the simulation
-context, such as `model`, are skipped with a warning and recorded in
+Newton version stop the run before dataset loading. Arguments supplied by the
+simulation context, such as `model`, are skipped with a warning and recorded in
 `run_summary.yaml` as `"NOT SET: <reason>"`. Solver-specific joint, body, and
 shape attributes are read from the USD (for example
 `newton:mujoco:solreflimit`); author them in the asset or in an override layer
@@ -114,9 +116,15 @@ that sublayers it. To support another Newton solver, subclass
 override only the lifecycle steps that differ from the defaults, and add the
 class to `NEWTON_SOLVERS`.
 
-MuJoCo requires `use_mujoco_contacts: true` (the default). External collision
-mode is rejected because the simulation context does not populate its contacts
-before each physics substep.
+MuJoCo requires `use_mujoco_contacts: true` (the default); `false` and `null`
+are rejected because the simulation context does not populate external contacts
+before each physics substep. `update_data_interval` must be integer `1` (the
+default), so measured initial state is synchronized on every episode and state
+updates remain correct during CUDA graph replay.
+
+For MuJoCo, `deterministic` accepts `not_guaranteed`, `run_to_run`, or
+`gpu_to_gpu` (or their integer enum values `0`, `1`, and `2`). These values are
+converted to Warp's determinism enum; `null` uses Warp's current default.
 
 See [Dataset loading](datasets.md) for the Parquet contract and alias behavior.
 
@@ -157,7 +165,7 @@ run writes:
 | `best_params.yaml` | Best candidate, position MSE, and result schema metadata. |
 | `optimization_log.csv` | Best and population-mean MSE for each generation. |
 | `run_summary.yaml` | Timestamp, best MSE, metric name, and generation count. |
-| `run_summary.yaml` `solver` | Solver type and the settings applied. |
+| `run_summary.yaml` `solver` | Solver type and requested constructor settings, including adapter defaults. Explicit `null` remains `null`; resolved USD/model values are not recorded. |
 | `identified.usda` | USD layer containing the fitted actuator opinions (Newton). |
 
 When MLOps tracking is enabled, the task also reports per-generation metrics

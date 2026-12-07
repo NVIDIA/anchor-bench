@@ -537,3 +537,36 @@ def Xform "Slider"''',
     np.testing.assert_allclose(replay_mse, scores, rtol=1.0e-5, atol=1.0e-8)
     assert replay_solver.mj_model.opt.integrator == (0 if explicit_null else 3)
     assert replay_solver.mj_model.opt.solver == (1 if explicit_null else 2)
+
+
+@pytest.mark.parametrize("interval", [0, 3])
+@pytest.mark.parametrize("replay", [False, True], ids=["fitting", "replay"])
+def test_sparse_mujoco_updates_are_rejected_in_fitting_and_replay(
+    scalar_asset: Path, interval: int, replay: bool
+) -> None:
+    config = _config(scalar_asset, settings={"update_data_interval": interval})
+    with (
+        wp.ScopedDevice("cpu"),
+        pytest.raises(ValueError, match=r"settings\.update_data_interval"),
+    ):
+        if replay:
+            _NewtonTrajectoryRunner(config)
+        else:
+            _evaluator(config)
+
+
+def test_string_determinism_reaches_native_solver_as_enum(scalar_asset: Path) -> None:
+    config = _config(
+        scalar_asset,
+        settings={"deterministic": "run_to_run"},
+    )
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        solver = evaluator._simulation_context.solver
+        assert isinstance(solver, newton.solvers.SolverMuJoCo)
+        assert solver._deterministic is wp.DeterministicMode.RUN_TO_RUN
+        episode = _trajectory(0.15, 0.15, samples=3)
+        first = evaluator.evaluate([_candidate(), _candidate()], [episode]).copy()
+        repeated = evaluator.evaluate([_candidate(), _candidate()], [episode]).copy()
+    np.testing.assert_allclose(first, 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(repeated, first, atol=1.0e-12)
