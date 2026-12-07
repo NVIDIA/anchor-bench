@@ -31,6 +31,14 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
         joint_names = [
             joint for group in self.config.joint_parameters for joint in group.names
         ]
+        parameter_space = create_parameter_space(self.config)
+        context = create_simulation_context(
+            self.config.simulation.type,
+            self.config.simulation.usd_path,
+            fixed_base=True,
+        )
+        evaluator = context.create_sysid_evaluator(self.config, parameter_space)
+        # Validate and construct the runtime before dataset downloads or uploads.
         trajectories = load_trajectories(
             self.config.dataset,
             joint_names=joint_names,
@@ -39,14 +47,7 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
                 self.config.mlops.upload_dataset if self.config.mlops else False
             ),
         )
-        parameter_space = create_parameter_space(self.config)
         optimizer = create_optimizer(self.config, parameter_space)
-        context = create_simulation_context(
-            self.config.simulation.type,
-            self.config.simulation.usd_path,
-            fixed_base=True,
-        )
-        evaluator = context.create_sysid_evaluator(self.config, parameter_space)
         objective = ActuatorSysIdObjective(
             parameter_space,
             evaluator,
@@ -91,6 +92,7 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
             identified_usd_path=evaluator.export_model(
                 best_parameters, output_directory
             ),
+            summary_fields=evaluator.run_summary(),
         )
         # Upload only after every SysID output file is finalized. TaskRunner
         # separately owns the completion marker and tracked-run status.
