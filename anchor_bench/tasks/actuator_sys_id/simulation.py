@@ -257,7 +257,8 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             for actuation in actuations:
                 actuation.before_substep(state, control, dt)
 
-        context.set_before_substep(before_substep)
+        if external:
+            context.set_before_substep(before_substep)
         model_joint_q = model.joint_q
         model_joint_qd = model.joint_qd
         model_joint_target_q = model.joint_target_q
@@ -437,6 +438,11 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
                 for joint_name in group.names
             },
             self.config.model_dump_json(),
+            unlimited_velocity_joints={
+                joint
+                for joint, group in self._group_by_joint.items()
+                if group.controller.implementation == "external_implicit"
+            },
         )
         return path
 
@@ -581,6 +587,16 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         joint_qd[self._joint_dof_indices] = 0.0
         context = self._simulation_context
         context.solver.reset(context.state)
+        # Solver reset clears numeric history; the owned pipeline separately
+        # retains contact correspondence across discontinuous episode poses.
+        pipeline = getattr(context.solver, "collision_pipeline", None)
+        if pipeline is not None:
+            pipeline.reset_contact_matching()
+
+        # DrivePD reads target velocity while the native drive assumes zero.
+        # Discard source-USD target velocities for the same PD law in both paths.
+        if context.control.joint_target_qd is not None:
+            context.control.joint_target_qd.zero_()
         for actuation in self._actuations:
             actuation.reset(context.control)
         for state in (context.state, context.state_next):

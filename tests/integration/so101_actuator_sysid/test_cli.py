@@ -111,15 +111,44 @@ def test_runs_actuator_sysid_config(
         for group in config.joint_parameters
         for joint_name in group.names
     }
+    implementations_by_joint = {
+        name: group.controller.implementation
+        for group in config.joint_parameters
+        for name in group.names
+    }
+    best_parameters = yaml.safe_load(
+        (output_directory / "best_params.yaml").read_text()
+    )["parameters"]
+    # SO-101 uses angular drives and the default joint-drive gain scaling (1).
+    radians_per_degree = math.pi / 180.0
     for joint_name in joint_names:
         joint = identified_joints[joint_name]
         drive = UsdPhysics.DriveAPI.Get(joint, "angular")
+        fitted = best_parameters[joint_name]
+        assert drive.GetStiffnessAttr().Get() == pytest.approx(
+            fitted["stiffness"] * radians_per_degree
+        )
+        assert drive.GetDampingAttr().Get() == pytest.approx(
+            fitted["damping"] * radians_per_degree
+        )
+        for attribute, parameter, scale in [
+            ("newton:armature", "armature", 1.0),
+            ("newton:friction", "dry_friction", 1.0),
+            ("newton:damping", "viscous_friction", radians_per_degree),
+        ]:
+            assert joint.GetAttribute(attribute).Get() == pytest.approx(
+                fitted[parameter] * scale
+            )
         assert drive.GetMaxForceAttr().Get() == pytest.approx(
             float(clamps_by_joint[joint_name].effort_limit)
         )
-        assert joint.GetAttribute("newton:velocityLimit").Get() == pytest.approx(
-            float(clamps_by_joint[joint_name].velocity_limit) / (math.pi / 180.0)
-        )
+        velocity_limit = joint.GetAttribute("newton:velocityLimit").Get()
+        if implementations_by_joint[joint_name] == "external_implicit":
+            assert velocity_limit == math.inf
+        else:
+            assert velocity_limit == pytest.approx(
+                float(clamps_by_joint[joint_name].velocity_limit) / radians_per_degree
+            )
     with (output_directory / "optimization_log.csv").open(
         newline="",
         encoding="utf-8",

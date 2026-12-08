@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 import yaml
 
+from anchor_bench.core.simulation.newton_solvers import get_solver_adapter
 from anchor_bench.errors import DatasetAlignmentError
 from anchor_bench.mlops import MLOpsRun, bind_active_run
 from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
@@ -382,3 +383,37 @@ def test_writes_fitted_parameters_and_generation_history(tmp_path):
     summary = yaml.safe_load(result.run_summary_path.read_text())
     assert summary["solver"]["settings"]["model"].startswith("NOT SET: ")
     assert result.identified_usd_path == identified_usd_path
+
+
+@pytest.mark.parametrize(
+    ("solver_type", "settings", "message"),
+    [
+        ("warp-mujoco", {}, "Unknown Newton solver"),
+        ("warp_mujoco", {"ls_iteration": 2}, r"settings\.ls_iteration"),
+        ("warp_mujoco", {"update_data_interval": 2}, "update_data_interval"),
+        ("warp_mujoco", {"deterministic": "unknown"}, "deterministic"),
+    ],
+)
+def test_solver_errors_fail_before_dataset_loading(
+    tmp_path, monkeypatch, solver_type, settings, message
+):
+    config = _config(tmp_path)
+    config.simulation.solver.type = solver_type
+    config.simulation.solver.settings = settings
+
+    class Context:
+        def create_sysid_evaluator(self, task_config, parameter_space):
+            solver = task_config.simulation.solver
+            get_solver_adapter(solver.type).match_settings(solver.settings)
+            raise AssertionError("Invalid solver configuration was accepted")
+
+    def unexpected_dataset_load(*args, **kwargs):
+        raise AssertionError("Dataset accessed before solver validation")
+
+    # Skip native model construction, but keep adapter validation and task ordering real.
+    monkeypatch.setattr(
+        task_module, "create_simulation_context", lambda *a, **k: Context()
+    )
+    monkeypatch.setattr(task_module, "load_trajectories", unexpected_dataset_load)
+    with pytest.raises(ValueError, match=message):
+        ActuatorSysIdTask(config).run(tmp_path)

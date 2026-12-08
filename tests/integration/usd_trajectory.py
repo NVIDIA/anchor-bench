@@ -98,6 +98,9 @@ class _NewtonTrajectoryRunner:
     """Replay measured commands using actuator properties authored in one USD."""
 
     def __init__(self, config: ActuatorSysIdConfig) -> None:
+        # This reference replay intentionally uses MuJoCo, independently of the
+        # fitting solver (see #181). Registration and contacts below are MuJoCo-
+        # specific; the adapter supplies its shared constructor defaults/guards.
         builder = newton.ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.add_usd(
