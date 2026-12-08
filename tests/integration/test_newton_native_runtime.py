@@ -270,10 +270,15 @@ def test_mixed_groups_keep_native_gains_and_zero_external_ones(
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
-def test_external_pd_runs_with_cuda_graph_capture(scalar_asset: Path) -> None:
+@pytest.mark.parametrize("mempool", [True, False])
+def test_external_pd_runs_with_cuda_graph_capture(
+    scalar_asset: Path, mempool: bool
+) -> None:
     config = _config(scalar_asset, implementation="external_implicit")
-    with wp.ScopedDevice("cuda:0"):
+    with wp.ScopedDevice("cuda:0"), wp.ScopedMempool("cuda:0", enable=mempool):
         evaluator = _evaluator(config)
+        executor = evaluator._simulation_context._step_executor
+        assert (executor._graph is not None) == mempool
         scores = evaluator.evaluate(
             [_candidate(), _candidate(stiffness=80.0)], [_trajectory(0.6, 0.0)]
         )

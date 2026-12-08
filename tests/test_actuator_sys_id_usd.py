@@ -207,3 +207,25 @@ def test_rejects_controller_clamps_for_different_joints(tmp_path):
             {"slider": _clamps()},
             _CONFIG_METADATA,
         )
+
+
+def test_external_export_overrides_inherited_velocity_limit(tmp_path):
+    source, output = tmp_path / "robot.usda", tmp_path / "identified.usda"
+    _create_source_usd(source)
+    source_stage = Usd.Stage.Open(str(source))
+    source_stage.GetPrimAtPath("/World/hip").CreateAttribute(
+        "newton:velocityLimit", Sdf.ValueTypeNames.Float, custom=True
+    ).Set(1.0)
+    source_stage.GetRootLayer().Save()
+    write_identified_usd_layer(
+        source,
+        output,
+        {"hip": _parameters()},
+        {"hip": _clamps()},
+        _CONFIG_METADATA,
+        unlimited_velocity_joints={"hip"},
+    )
+    stage = Usd.Stage.Open(str(output))
+    assert math.isinf(
+        stage.GetPrimAtPath("/World/hip").GetAttribute("newton:velocityLimit").Get()
+    )

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import warnings
 from math import isclose
 from typing import Annotated, Dict, List, Literal, Optional, Union
 
@@ -64,6 +65,19 @@ class PdControllerConfig(StrictBaseModel):
     clamps: ControllerClamps
     stiffness: Bound
     damping: Bound
+
+    @model_validator(mode="after")
+    def warn_external_approximation(self) -> PdControllerConfig:
+        if self.implementation == "external_implicit":
+            warnings.warn(
+                "external_implicit: clamps.velocity_limit is not applied; "
+                "USD export uses an unlimited velocity. Actuator prediction "
+                "excludes passive joint damping, friction and constraint effects, so fitted "
+                "parameters may compensate for this approximation.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return self
 
 
 class JointParameters(StrictBaseModel):
