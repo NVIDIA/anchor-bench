@@ -53,6 +53,7 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
     _contacts: newton.Contacts | None
     _solver: newton.solvers.SolverBase
     _step_executor: NewtonStepExecutor
+    _sysid_evaluator: PopulationEvaluator | None = None
 
     def __init__(
         self,

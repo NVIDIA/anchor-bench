@@ -162,7 +162,9 @@ def test_actuator_config_rejects_dataset_timestep_mismatch(tmp_path):
         _config(tmp_path, dataset_dt=0.01)
 
 
+@pytest.mark.parametrize("batch_size", [None, 99])
 def test_newton_evaluator_uses_shared_simulation_context(
+    batch_size,
     tmp_path,
     monkeypatch,
     caplog,
@@ -230,7 +232,7 @@ def test_newton_evaluator_uses_shared_simulation_context(
             return True
 
     context = FakeContext()
-    config = _config(tmp_path)
+    config = _config(tmp_path).model_copy(update={"trajectory_batch_size": batch_size})
     monkeypatch.setattr(
         simulation_module,
         "_builder_joint_indices",
@@ -250,6 +252,13 @@ def test_newton_evaluator_uses_shared_simulation_context(
         evaluator = NewtonPopulationEvaluator(
             config, create_parameter_space(config), cast(Any, context)
         )
+
+    original_hook = context.after_interval
+    with pytest.raises(RuntimeError, match="one.*evaluator"):
+        NewtonPopulationEvaluator(
+            config, create_parameter_space(config), cast(Any, context)
+        )
+    assert context.after_interval == original_hook
 
     assert evaluator._simulation_context is context
     assert evaluator._simulation_context.control is context.control
@@ -330,6 +339,7 @@ def test_newton_evaluator_weights_episode_mse_by_transition_count(monkeypatch):
     evaluator.buffer_steps = 0
     evaluator.joint_names = ["hip"]
     evaluator._commands = cast(Any, SimpleNamespace(shape=(2, 10, 1)))
+    evaluator._cached_trajectories = ()
     score_sums = FakeScoreArray()
     evaluator._score_sums = cast(Any, score_sums)
 
@@ -659,6 +669,23 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
         measured_position=np.asarray([[1.0, 2.0], [2.0, 3.0], [3.0, 4.0]]),
     )
 
+    uploads = []
+    original_assign = wp.array.assign
+
+    def track_assign(array, values):
+        if array is evaluator._commands or array is evaluator._measured:
+            uploads.append(array)
+        return original_assign(array, values)
+
+    monkeypatch.setattr(wp.array, "assign", track_assign)
+    delayed_calls = []
+    original_delayed = evaluator._delayed_commands
+
+    def delayed(episode):
+        delayed_calls.append(episode)
+        return original_delayed(episode)
+
+    monkeypatch.setattr(evaluator, "_delayed_commands", delayed)
     scores = evaluator.evaluate(population, [trajectory])
 
     np.testing.assert_allclose(scores, [0.0, 1.0])
@@ -681,3 +708,27 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
     assert context.captured_steps == [(pytest.approx(0.002), 2)]
     assert context.solver.reset_states == [context.state]
     assert len(context.solver.changed_flags) == 1
+
+    # Identical episodes reuse prepared batches and resident device data.
+    context._simulated_positions = iter(([2.0, 3.0, 3.0, 4.0], [3.0, 4.0, 4.0, 5.0]))
+    repeated = evaluator.evaluate(population, [trajectory])
+    np.testing.assert_allclose(repeated, scores)
+    assert len(delayed_calls) == 1
+    assert len(uploads) == 2
+
+    # A new trajectory of the same shape replaces cached values, with no
+    # allocation growth to hide stale measurements or delayed commands.
+    changed = Trajectory(
+        experiment="changed",
+        joint_names=trajectory.joint_names,
+        commanded_position=trajectory.commanded_position + 1,
+        measured_position=trajectory.measured_position + 1,
+    )
+    context._simulated_positions = iter(([2.0, 3.0, 3.0, 4.0], [3.0, 4.0, 4.0, 5.0]))
+    changed_scores = evaluator.evaluate(population, [changed])
+    np.testing.assert_allclose(changed_scores, [1.0, 0.0])
+    assert len(delayed_calls) == 2
+    assert len(uploads) == 4
+    np.testing.assert_allclose(
+        context.target_history[-4], expected_targets[0] + np.asarray([0, 1, 1, 0, 1, 1])
+    )

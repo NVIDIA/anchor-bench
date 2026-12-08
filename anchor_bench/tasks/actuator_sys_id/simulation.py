@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from math import isclose
 from pathlib import Path
 from typing import ClassVar, Dict, List, Sequence, Tuple, cast
@@ -94,6 +95,15 @@ def _advance_step(
     step[0] = step[0] + 1
 
 
+@dataclass(frozen=True)
+class _TrajectoryBatch:
+    commands: np.ndarray
+    measured: np.ndarray
+    last_step: np.ndarray
+    score_end: np.ndarray
+    initial: np.ndarray
+
+
 class NewtonPopulationEvaluator(PopulationEvaluator):
     """Evaluate every candidate against a batch of trajectories in parallel.
 
@@ -124,6 +134,10 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         *,
         trajectory_count: int = 1,
     ) -> None:
+        if getattr(simulation_context, "_sysid_evaluator", None) is not None:
+            raise RuntimeError(
+                "only one system identification evaluator is allowed per simulation context"
+            )
         if trajectory_count < 1:
             raise ValueError("trajectory_count must be positive")
         self.config = config
@@ -137,6 +151,15 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             config.trajectory_batch_size or trajectory_count, trajectory_count
         )
         self.world_count = self.num_envs * self.trajectory_slots
+        if self.world_count >= 1024:
+            logger.warning(
+                "System identification will allocate %d Newton worlds "
+                "(%d candidates x %d trajectory slots); reduce "
+                "trajectory_batch_size if GPU memory is insufficient",
+                self.world_count,
+                self.num_envs,
+                self.trajectory_slots,
+            )
         self.physics_dt = 1.0 / config.simulation.physics_freq
         self.control_dt = 1.0 / config.simulation.control_freq
         dataset_dt = float(config.dataset.resampling.dt)
@@ -156,6 +179,7 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         self._initialize_simulation(simulation_context)
         self._initialize_device_buffers()
         self._capture_step_graph()
+        simulation_context._sysid_evaluator = self
 
     def _initialize_simulation(self, context: NewtonSimulationContext) -> None:
         initial = self.parameter_space.decode(self.parameter_space.initial_normalized)
@@ -275,6 +299,9 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         self._step = wp.zeros(1, dtype=wp.int32, device=device)
         self._last_step = wp.zeros(self.trajectory_slots, dtype=wp.int32, device=device)
         self._score_end = wp.zeros_like(self._last_step)
+        self._cached_trajectories: tuple[Trajectory, ...] = ()
+        self._batch_cache: dict[tuple[int, ...], _TrajectoryBatch] = {}
+        self._uploaded_batch: _TrajectoryBatch | None = None
         self._allocate_trajectory_buffers(1)
         logger.debug(
             "Initialized device score accumulation device=%s worlds=%d "
@@ -286,6 +313,8 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         )
 
     def _allocate_trajectory_buffers(self, step_capacity: int) -> None:
+        self._batch_cache.clear()
+        self._uploaded_batch = None
         shape = (self.trajectory_slots, step_capacity, len(self.joint_names))
         self._commands = wp.zeros(shape, dtype=wp.float32, device=self._device)
         self._measured = wp.zeros(shape, dtype=wp.float64, device=self._device)
@@ -360,6 +389,15 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         if not trajectories:
             raise ValueError("system identification requires trajectories")
         steps = [self._trajectory_steps(trajectory) for trajectory in trajectories]
+        # Trajectory owns read-only position arrays. Retain the objects as well
+        # as their identities so IDs cannot be recycled while batches are cached.
+        cached = self._cached_trajectories
+        if len(cached) != len(trajectories) or any(
+            previous is not current for previous, current in zip(cached, trajectories)
+        ):
+            self._cached_trajectories = tuple(trajectories)
+            self._batch_cache = {}
+            self._uploaded_batch = None
         if max(steps) > self._commands.shape[1]:
             self._allocate_trajectory_buffers(max(steps))
             self._capture_step_graph()
@@ -445,6 +483,26 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
     ) -> None:
         """Replay up to one trajectory per slot, accumulating world errors."""
 
+        key = tuple(id(trajectory) for trajectory in batch)
+        prepared = self._batch_cache.get(key)
+        if prepared is None:
+            prepared = self._prepare_batch(batch, steps)
+            self._batch_cache[key] = prepared
+        if self._uploaded_batch is not prepared:
+            self._commands.assign(prepared.commands)
+            self._measured.assign(prepared.measured)
+            self._last_step.assign(prepared.last_step)
+            self._score_end.assign(prepared.score_end)
+            self._uploaded_batch = prepared
+        self._reset(prepared.initial)
+        for _ in range(max(steps)):
+            self._step_control_interval()
+
+    def _prepare_batch(
+        self, batch: Sequence[Trajectory], steps: Sequence[int]
+    ) -> _TrajectoryBatch:
+        """Prepare owned host arrays once for each immutable trajectory batch."""
+
         shape = self._commands.shape
         commands = np.zeros(shape, dtype=np.float32)
         measured = np.zeros(shape, dtype=np.float64)
@@ -462,13 +520,7 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             last_step[slot] = count - 1
             score_end[slot] = count if slot < len(batch) else 0
             initial[slot] = trajectory.measured_position[0]
-        self._commands.assign(commands)
-        self._measured.assign(measured)
-        self._last_step.assign(last_step)
-        self._score_end.assign(score_end)
-        self._reset(initial)
-        for _ in range(max(steps)):
-            self._step_control_interval()
+        return _TrajectoryBatch(commands, measured, last_step, score_end, initial)
 
     def _delayed_commands(self, trajectory: Trajectory) -> np.ndarray:
         commanded = np.asarray(trajectory.commanded_position, dtype=np.float32)

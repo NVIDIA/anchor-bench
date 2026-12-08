@@ -175,6 +175,10 @@ The runtime loads the configured trajectories, evaluates optimizer candidates
 in the simulator selected by `simulation.type`, and stops when the optimizer
 reaches its iteration or convergence condition.
 
+A Newton simulation context supports one system identification evaluator.
+Constructing a second evaluator on the same context raises an error to preserve
+its simulation hooks. Reuse the evaluator across optimizer generations.
+
 ## Add another simulator
 
 System identification creates the `SimulationContext` registered for
@@ -183,6 +187,8 @@ and asks it for an evaluator. To support another simulator:
 
 1. Subclass `SimulationContext` and override `create_sysid_evaluator()` to
    return a `PopulationEvaluator` that scores candidates in that simulator.
+   Accept the keyword-only `trajectory_count` argument, the number of episodes
+   each evaluation replays, and use it to size parallel resources if needed.
 2. Optionally override `PopulationEvaluator.export_model()` to write the fitted
    model; the default writes nothing.
 3. Optionally override `PopulationEvaluator.run_summary()` to add fields to
