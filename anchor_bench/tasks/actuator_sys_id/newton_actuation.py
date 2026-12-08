@@ -12,6 +12,11 @@ from typing import ClassVar, cast
 import newton
 import numpy as np
 import warp as wp
+from newton._src.sim.inverse_dynamics import (
+    _compute_coriolis_force,
+    _compute_gravity_force,
+    _InverseDynamicsScratchBuffer,
+)
 from newton.actuators import Actuator, ClampingMaxEffort, DrivePD, JointSpaceResponse
 
 from anchor_bench.tasks.actuator_sys_id.model import Candidate
@@ -136,7 +141,19 @@ class ExternalImplicitPD(NewtonActuation):
         # Binding replaces the constructor arrays with live views; keep those.
         self._kp = drive.kp
         self._kd = drive.kd
-        self._bias_state = model.state()
+        # Newton 1e5036c exposes no public scratch-reuse API. Keep this adapter
+        # aligned with its passive-ID implementation when updating the pin.
+        assert model.joint_target_q is not None
+        self._bias_scratch = _InverseDynamicsScratchBuffer(
+            body_count=model.body_count,
+            articulation_count=model.articulation_count,
+            joint_dof_count=model.joint_dof_count,
+            joint_target_q_count=model.joint_target_q.shape[0],
+            max_dofs_per_articulation=model.max_dofs_per_articulation,
+            max_joints_per_articulation=model.max_joints_per_articulation,
+            world_count=model.world_count,
+            device=device,
+        )
         self._gravity = wp.zeros(model.joint_dof_count, dtype=float, device=device)
         self._coriolis = wp.zeros_like(self._gravity)
         self._bias = wp.zeros_like(self._gravity)
@@ -158,18 +175,14 @@ class ExternalImplicitPD(NewtonActuation):
         self, state: newton.State, control: newton.Control | None, dt: float
     ) -> None:
         self._response.refresh(state)
-        # Evaluate bias on a scratch state so solver-owned body poses are untouched.
-        # Finalized models always provide joint coordinates and velocities.
-        joint_q = cast("wp.array", state.joint_q)
-        joint_qd = cast("wp.array", state.joint_qd)
-        self._bias_state.joint_q = joint_q
-        self._bias_state.joint_qd = joint_qd
-        newton.eval_fk(self._model, joint_q, joint_qd, self._bias_state)
-        newton.eval_inverse_dynamics_passive(
-            self._model,
-            self._bias_state,
-            gravity_force=self._gravity,
-            coriolis_force=self._coriolis,
+        # refresh already updates this private FK state without changing the
+        # solver-owned poses. Reuse it and the persistent RNEA buffers.
+        bias_state = self._response._fk_state
+        _compute_gravity_force(
+            self._model, bias_state, self._gravity, self._bias_scratch
+        )
+        _compute_coriolis_force(
+            self._model, bias_state, self._coriolis, self._bias_scratch
         )
         wp.launch(
             _sum_bias,
@@ -187,4 +200,8 @@ class ExternalImplicitPD(NewtonActuation):
             control.joint_f.zero_()
 
     def is_graphable(self) -> bool:
-        return self._actuator.is_graphable()
+        # Newton actuator internals may still allocate while capturing. Keep
+        # eager stepping available when Warp cannot capture those allocations.
+        return (
+            wp.is_mempool_enabled(self._model.device) and self._actuator.is_graphable()
+        )

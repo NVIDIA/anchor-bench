@@ -7,6 +7,7 @@ from typing import Any, ClassVar
 
 import newton
 import pytest
+import warp as wp
 from pydantic import JsonValue
 
 from anchor_bench.core.simulation import newton_solvers
@@ -198,3 +199,44 @@ def test_vbd_owns_its_collision_pipeline_and_steps_without_contacts(monkeypatch)
     assert pipeline.args == ("model", "explicit", "latest")
     assert str(recorded["collision_pipeline"]).startswith("NOT SET: ")
     assert VBDAdapter().step_contacts(MODEL) is None
+
+
+@pytest.mark.parametrize("interval", [0, 2, 3, -1, None, True, 1.0, "1"])
+def test_mujoco_rejects_update_intervals_that_break_episode_sync(interval):
+    with pytest.raises(ValueError, match=r"settings\.update_data_interval"):
+        MuJoCoAdapter().match_settings({"update_data_interval": interval})
+
+
+def test_mujoco_accepts_per_step_data_sync():
+    kwargs, recorded = MuJoCoAdapter().match_settings({"update_data_interval": 1})
+    assert kwargs["update_data_interval"] == 1
+    assert recorded["update_data_interval"] == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("not_guaranteed", wp.DeterministicMode.NOT_GUARANTEED),
+        ("run_to_run", wp.DeterministicMode.RUN_TO_RUN),
+        ("gpu_to_gpu", wp.DeterministicMode.GPU_TO_GPU),
+        (0, wp.DeterministicMode.NOT_GUARANTEED),
+        (1, wp.DeterministicMode.RUN_TO_RUN),
+        (2, wp.DeterministicMode.GPU_TO_GPU),
+    ],
+)
+def test_mujoco_converts_json_determinism_to_warp_enum(value, expected):
+    kwargs, recorded = MuJoCoAdapter().match_settings({"deterministic": value})
+    assert kwargs["deterministic"] is expected
+    assert recorded["deterministic"] == value
+
+
+@pytest.mark.parametrize("value", ["invalid", 3, True, 1.0, [], {}])
+def test_mujoco_rejects_invalid_determinism(value):
+    with pytest.raises(ValueError, match=r"settings\.deterministic"):
+        MuJoCoAdapter().match_settings({"deterministic": value})
+
+
+def test_mujoco_null_determinism_defers_to_warp():
+    kwargs, recorded = MuJoCoAdapter().match_settings({"deterministic": None})
+    assert kwargs["deterministic"] is None
+    assert recorded["deterministic"] is None

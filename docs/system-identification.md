@@ -101,11 +101,13 @@ settle without advancing it ahead of the measurements.
 `warp_mujoco`, omitted `integrator` and `solver` settings use `implicitfast`
 and `newton`, preserving the previous sysID behavior even when the USD authors
 different options. Explicit settings override these defaults; YAML `null`
-delegates that option to Newton, which uses the USD/model value when available.
+delegates that option to Newton, which uses the USD/model value when available
+(except `use_mujoco_contacts` and `update_data_interval`, which reject `null`
+as described below).
 Other omitted settings use Newton's defaults and USD/model values. Unknown
 constructor parameters are errors, so typos or options missing from the installed
-Newton version stop the run before fitting. Arguments supplied by the simulation
-context, such as `model`, are skipped with a warning and recorded in
+Newton version stop the run before dataset loading. Arguments supplied by the
+simulation context, such as `model`, are skipped with a warning and recorded in
 `run_summary.yaml` as `"NOT SET: <reason>"`. Solver-specific joint, body, and
 shape attributes are read from the USD (for example
 `newton:mujoco:solreflimit`); author them in the asset or in an override layer
@@ -114,9 +116,15 @@ that sublayers it. To support another Newton solver, subclass
 override only the lifecycle steps that differ from the defaults, and add the
 class to `NEWTON_SOLVERS`.
 
-MuJoCo requires `use_mujoco_contacts: true` (the default). External collision
-mode is rejected because the simulation context does not populate its contacts
-before each physics substep.
+MuJoCo requires `use_mujoco_contacts: true` (the default); `false` and `null`
+are rejected because the simulation context does not populate external contacts
+before each physics substep. `update_data_interval` must be integer `1` (the
+default), so measured initial state is synchronized on every episode and state
+updates remain correct during CUDA graph replay.
+
+For MuJoCo, `deterministic` accepts `not_guaranteed`, `run_to_run`, or
+`gpu_to_gpu` (or their integer enum values `0`, `1`, and `2`). These values are
+converted to Warp's determinism enum; `null` uses Warp's current default.
 
 `controller.implementation` selects how candidate gains are applied:
 
@@ -125,9 +133,11 @@ before each physics substep.
 - `external_implicit`: Newton's implicit external PD actuator. The PD law is
   solved against the coupled joint-space response with the gravity and
   Coriolis bias at the current state, and effort is clamped to
-  `clamps.effort_limit`. `clamps.velocity_limit` is not applied. Fitted gains
-  are exported to the same USD drive attributes; consumers that use a native
-  drive may behave slightly differently.
+  `clamps.effort_limit`. `clamps.velocity_limit` is not applied and configuration
+  validation warns about this. USD export authors an infinite
+  `newton:velocityLimit` for these joints, overriding any source-asset limit.
+  Fitted gains are exported to the same USD drive attributes; consumers that
+  use a native drive may behave slightly differently.
 
 The external actuator predicts motion using inertia and armature with
 gravity/Coriolis bias feedback. Joint damping, dry friction, and joint limits
@@ -135,7 +145,16 @@ remain active in the physics solver, but their effects are not included in
 that prediction. The implicit effort calculation is therefore approximate
 when those effects are significant. On the pinned MuJoCo implementation,
 `mujoco_warp.solve_m` also inverts the bare mass matrix; using it as the response
-would not remove this approximation.
+would not remove this approximation. Fitted parameters may compensate for
+these missing effects; parameter recovery with a complete controller response
+has not been established. With mixed native/external groups, the external
+prediction also omits the forces from native drives on other DOFs even though
+inertial coupling is retained. Both controller paths reset target velocity to
+zero so source-USD target velocities do not change the fitted PD law.
+
+Passive bias reuses scratch buffers and the response's FK result through a
+small adapter to the pinned Newton internals. This adapter must be checked when
+updating Newton. Devices without Warp memory pools use eager external stepping.
 
 VBD's native joint drive enforces neither `joint_effort_limit` nor
 `joint_velocity_limit`. Configuration validation warns for each VBD/native
@@ -188,7 +207,7 @@ run writes:
 | `best_params.yaml` | Best candidate, position MSE, and result schema metadata. |
 | `optimization_log.csv` | Best and population-mean MSE for each generation. |
 | `run_summary.yaml` | Timestamp, best MSE, metric name, and generation count. |
-| `run_summary.yaml` `solver` | Solver type and the settings applied. |
+| `run_summary.yaml` `solver` | Solver type and requested constructor settings, including adapter defaults. Explicit `null` remains `null`; resolved USD/model values are not recorded. |
 | `identified.usda` | USD layer containing the fitted actuator opinions (Newton). |
 
 When MLOps tracking is enabled, the task also reports per-generation metrics

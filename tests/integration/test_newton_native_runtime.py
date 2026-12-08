@@ -280,10 +280,15 @@ def test_mixed_groups_keep_native_gains_and_zero_external_ones(
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="requires CUDA")
-def test_external_pd_runs_with_cuda_graph_capture(scalar_asset: Path) -> None:
+@pytest.mark.parametrize("mempool", [True, False])
+def test_external_pd_runs_with_cuda_graph_capture(
+    scalar_asset: Path, mempool: bool
+) -> None:
     config = _config(scalar_asset, implementation="external_implicit")
-    with wp.ScopedDevice("cuda:0"):
+    with wp.ScopedDevice("cuda:0"), wp.ScopedMempool("cuda:0", enable=mempool):
         evaluator = _evaluator(config)
+        executor = evaluator._simulation_context._step_executor
+        assert (executor._graph is not None) == mempool
         scores = evaluator.evaluate(
             [_candidate(), _candidate(stiffness=80.0)], [_trajectory(0.6, 0.0)]
         )
@@ -758,3 +763,36 @@ def Cube "floor" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {
         count = int(contacts.rigid_contact_count.numpy()[0])
         assert count > 0
         assert np.all(matches.numpy()[:count] == -1)
+
+
+@pytest.mark.parametrize("interval", [0, 3])
+@pytest.mark.parametrize("replay", [False, True], ids=["fitting", "replay"])
+def test_sparse_mujoco_updates_are_rejected_in_fitting_and_replay(
+    scalar_asset: Path, interval: int, replay: bool
+) -> None:
+    config = _config(scalar_asset, settings={"update_data_interval": interval})
+    with (
+        wp.ScopedDevice("cpu"),
+        pytest.raises(ValueError, match=r"settings\.update_data_interval"),
+    ):
+        if replay:
+            _NewtonTrajectoryRunner(config)
+        else:
+            _evaluator(config)
+
+
+def test_string_determinism_reaches_native_solver_as_enum(scalar_asset: Path) -> None:
+    config = _config(
+        scalar_asset,
+        settings={"deterministic": "run_to_run"},
+    )
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        solver = evaluator._simulation_context.solver
+        assert isinstance(solver, newton.solvers.SolverMuJoCo)
+        assert solver._deterministic is wp.DeterministicMode.RUN_TO_RUN
+        episode = _trajectory(0.15, 0.15, samples=3)
+        first = evaluator.evaluate([_candidate(), _candidate()], [episode]).copy()
+        repeated = evaluator.evaluate([_candidate(), _candidate()], [episode]).copy()
+    np.testing.assert_allclose(first, 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(repeated, first, atol=1.0e-12)

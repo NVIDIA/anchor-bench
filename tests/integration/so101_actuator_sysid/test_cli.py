@@ -111,6 +111,11 @@ def test_runs_actuator_sysid_config(
         for group in config.joint_parameters
         for joint_name in group.names
     }
+    implementations_by_joint = {
+        name: group.controller.implementation
+        for group in config.joint_parameters
+        for name in group.names
+    }
     best_parameters = yaml.safe_load(
         (output_directory / "best_params.yaml").read_text()
     )["parameters"]
@@ -137,9 +142,13 @@ def test_runs_actuator_sysid_config(
         assert drive.GetMaxForceAttr().Get() == pytest.approx(
             float(clamps_by_joint[joint_name].effort_limit)
         )
-        assert joint.GetAttribute("newton:velocityLimit").Get() == pytest.approx(
-            float(clamps_by_joint[joint_name].velocity_limit) / (math.pi / 180.0)
-        )
+        velocity_limit = joint.GetAttribute("newton:velocityLimit").Get()
+        if implementations_by_joint[joint_name] == "external_implicit":
+            assert velocity_limit == math.inf
+        else:
+            assert velocity_limit == pytest.approx(
+                float(clamps_by_joint[joint_name].velocity_limit) / radians_per_degree
+            )
     with (output_directory / "optimization_log.csv").open(
         newline="",
         encoding="utf-8",

@@ -210,7 +210,7 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
 
     @property
     def solver_settings(self) -> Mapping[str, JsonValue]:
-        """Return settings as applied, with skipped keys marked NOT SET."""
+        """Return requested constructor settings, with skipped keys marked NOT SET."""
 
         self._ensure_initialized()
         return MappingProxyType(deepcopy(self._solver_settings))

@@ -249,28 +249,7 @@ def test_newton_evaluator_uses_shared_simulation_context(
     assert evaluator._simulation_context is context
     assert evaluator._simulation_context.control is context.control
 
-    calls: list[object] = []
-
-    class Effort:
-        def __init__(self) -> None:
-            self.value = 1.0
-
-        def zero_(self) -> None:
-            self.value = 0.0
-            calls.append("zero")
-
-    class RecordingActuation:
-        def before_substep(self, state, control, dt):
-            calls.append((state, control.joint_f.value, dt))
-
-    effort = Effort()
-    control = SimpleNamespace(joint_f=effort)
-    evaluator._actuations.extend(
-        cast(Any, [RecordingActuation(), RecordingActuation()])
-    )
-    context.before_substep("state", control, 0.005)
-    # Joint efforts are zeroed once, before any actuation accumulates into them.
-    assert calls == ["zero", ("state", 0.0, 0.005), ("state", 0.0, 0.005)]
+    assert not hasattr(context, "before_substep")
     np.testing.assert_allclose(evaluator._base_targets, [1.0, 2.0])
     assert context.created_world_count == config.num_envs
     assert context.template.joint_target_ke == [15.0]
@@ -292,7 +271,16 @@ def test_newton_evaluator_uses_shared_simulation_context(
 
     candidate: Candidate = {"hip": {"stiffness": 20.0}}
 
-    def write_usd(source, output, parameters, controller_clamps, config_metadata):
+    def write_usd(
+        source,
+        output,
+        parameters,
+        controller_clamps,
+        config_metadata,
+        *,
+        unlimited_velocity_joints,
+    ):
+        assert unlimited_velocity_joints == set()
         assert source == config.simulation.usd_path
         assert parameters == candidate
         assert controller_clamps == {
@@ -408,6 +396,9 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(
         def assign(self, values):
             self.values = np.asarray(values, dtype=np.float32)
 
+        def zero_(self):
+            self.values.fill(0.0)
+
     class FakeSolver:
         def __init__(self):
             self.reset_states = []
@@ -433,7 +424,10 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(
         if owns_pipeline
         else None
     )
+
+    target_velocity = FakeArray([7.0, -4.0])
     context = SimpleNamespace(
+        control=SimpleNamespace(joint_target_qd=target_velocity),
         model=object(),
         solver=solver,
         state=state,
@@ -455,6 +449,7 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(
 
     evaluator._reset(np.asarray([0.75], dtype=np.float32))
 
+    np.testing.assert_array_equal(target_velocity.values, [0.0, 0.0])
     assert solver.reset_states == [state]
     assert matching_resets == ([True] if owns_pipeline else [])
     assert fk_calls == [
@@ -503,6 +498,7 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
                 joint_q=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_qd=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_target_q=FakeArray([-9.0] * 6),
+                joint_target_qd=None,
                 joint_target_ke=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_target_kd=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_armature=FakeArray([0.0, 0.0, 0.0, 0.0]),
@@ -519,6 +515,7 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
             )
             self.control = SimpleNamespace(
                 joint_target_q=FakeArray([-9.0] * 6),
+                joint_target_qd=None,
             )
             self.solver = FakeSolver()
             self.step_dts = []
@@ -647,3 +644,10 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
     assert score_sums.numpy_calls == 1
     assert context.solver.reset_states == [context.state]
     assert len(context.solver.changed_flags) == 1
+
+
+def test_external_controller_warns_about_ignored_velocity_limit(tmp_path):
+    data = _config(tmp_path).model_dump()
+    data["joint_parameters"][0]["controller"]["implementation"] = "external_implicit"
+    with pytest.warns(UserWarning, match="velocity_limit.*not applied"):
+        ActuatorSysIdConfig.model_validate(data)

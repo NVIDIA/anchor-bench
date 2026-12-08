@@ -209,15 +209,15 @@ def test_solver_settings_default_to_empty(valid_config_data):
 
 
 @pytest.mark.parametrize(
-    ("solver", "implementation"),
+    ("solver", "implementation", "warning_prefixes"),
     [
-        ("warp_mujoco", "native"),
-        ("warp_mujoco", "external_implicit"),
-        ("vbd", "external_implicit"),
+        ("warp_mujoco", "native", []),
+        ("warp_mujoco", "external_implicit", ["external_implicit:"]),
+        ("vbd", "external_implicit", ["external_implicit:"]),
     ],
 )
-def test_supported_controller_combinations_do_not_warn(
-    valid_config_data, solver, implementation
+def test_supported_controllers_report_only_applicable_warnings(
+    valid_config_data, solver, implementation, warning_prefixes
 ):
     valid_config_data["joint_parameters"][0]["parameters"]["armature"] = {
         "lower": 0.0,
@@ -232,7 +232,9 @@ def test_supported_controller_combinations_do_not_warn(
         warnings.simplefilter("always")
         ActuatorSysIdConfig.model_validate(valid_config_data)
 
-    assert caught == []
+    assert len(caught) == len(warning_prefixes)
+    for warning, prefix in zip(caught, warning_prefixes, strict=True):
+        assert str(warning.message).startswith(prefix)
 
 
 def test_vbd_warns_for_each_native_controller_group(valid_config_data):
@@ -256,8 +258,14 @@ def test_vbd_warns_for_each_native_controller_group(valid_config_data):
     with pytest.warns(UserWarning, match="VBD native PD ignores") as caught:
         ActuatorSysIdConfig.model_validate(valid_config_data)
 
-    assert len(caught) == 2
-    for warning, joint in zip(caught, ["hip", "ankle"], strict=True):
+    assert len(caught) == 3
+    native_warnings = [
+        warning
+        for warning in caught
+        if str(warning.message).startswith("VBD native PD ignores")
+    ]
+    assert sum(str(w.message).startswith("external_implicit:") for w in caught) == 1
+    for warning, joint in zip(native_warnings, ["hip", "ankle"], strict=True):
         message = str(warning.message)
         assert f"joints {joint}" in message
         assert "controller.clamps.effort_limit" in message
@@ -295,7 +303,7 @@ def test_vbd_warns_when_armature_is_ignored(valid_config_data, mode, bounds):
 
 
 @pytest.mark.parametrize("mode", ["block_sparse_joints", "block_sparse_levels"])
-def test_vbd_sparse_modes_allow_armature(valid_config_data, mode):
+def test_vbd_sparse_modes_do_not_warn_about_armature(valid_config_data, mode):
     valid_config_data["simulation"]["solver"] = {
         "type": "vbd",
         "settings": {"rigid_articulation_solve": mode},
@@ -306,4 +314,5 @@ def test_vbd_sparse_modes_allow_armature(valid_config_data, mode):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         ActuatorSysIdConfig.model_validate(valid_config_data)
-    assert caught == []
+    assert len(caught) == 1
+    assert str(caught[0].message).startswith("external_implicit:")
