@@ -126,6 +126,36 @@ For MuJoCo, `deterministic` accepts `not_guaranteed`, `run_to_run`, or
 `gpu_to_gpu` (or their integer enum values `0`, `1`, and `2`). These values are
 converted to Warp's determinism enum; `null` uses Warp's current default.
 
+`controller.implementation` selects how candidate gains are applied:
+
+- `native` (default): the solver's joint position drive. Clamp support depends
+  on the selected solver.
+- `external_implicit`: Newton's implicit external PD actuator. The PD law is
+  solved against the coupled joint-space response with the gravity and
+  Coriolis bias at the current state, and effort is clamped to
+  `clamps.effort_limit`. `clamps.velocity_limit` is not applied and configuration
+  validation warns about this. USD export authors an infinite
+  `newton:velocityLimit` for these joints, overriding any source-asset limit.
+  Fitted gains are exported to the same USD drive attributes; consumers that
+  use a native drive may behave slightly differently.
+
+The external actuator predicts motion using inertia and armature with
+gravity/Coriolis bias feedback. Joint damping, dry friction, and joint limits
+remain active in the physics solver, but their effects are not included in
+that prediction. The implicit effort calculation is therefore approximate
+when those effects are significant. On the pinned MuJoCo implementation,
+`mujoco_warp.solve_m` also inverts the bare mass matrix; using it as the response
+would not remove this approximation. Fitted parameters may compensate for
+these missing effects; parameter recovery with a complete controller response
+has not been established. With mixed native/external groups, the external
+prediction also omits the forces from native drives on other DOFs even though
+inertial coupling is retained. Both controller paths reset target velocity to
+zero so source-USD target velocities do not change the fitted PD law.
+
+Passive bias reuses scratch buffers and the response's FK result through a
+small adapter to the pinned Newton internals. This adapter must be checked when
+updating Newton. Devices without Warp memory pools use eager external stepping.
+
 See [Dataset loading](datasets.md) for the Parquet contract and alias behavior.
 
 ## Run a custom task
