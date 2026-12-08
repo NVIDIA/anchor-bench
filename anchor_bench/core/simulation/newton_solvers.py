@@ -12,6 +12,7 @@ from copy import deepcopy
 from typing import Any, ClassVar
 
 import newton
+import warp as wp
 from pydantic import JsonValue
 
 NOT_SET_PREFIX = "NOT SET: "
@@ -91,14 +92,41 @@ class MuJoCoAdapter(NewtonSolverAdapter):
         self, model: newton.Model, settings: Mapping[str, JsonValue]
     ) -> tuple[newton.solvers.SolverBase, dict[str, JsonValue]]:
         """Preserve the established sysID physics unless explicitly overridden."""
+        return super().create_solver(
+            model, {"integrator": "implicitfast", "solver": "newton", **settings}
+        )
+
+    def match_settings(
+        self, settings: Mapping[str, JsonValue]
+    ) -> tuple[dict[str, Any], dict[str, JsonValue]]:
         if not settings.get("use_mujoco_contacts", True):
             raise ValueError(
                 "simulation.solver.settings.use_mujoco_contacts must be true: "
                 "the Newton simulation context does not populate external contacts"
             )
-        return super().create_solver(
-            model, {"integrator": "implicitfast", "solver": "newton", **settings}
-        )
+        interval = settings.get("update_data_interval", 1)
+        if type(interval) is not int or interval != 1:
+            raise ValueError(
+                "simulation.solver.settings.update_data_interval must be integer 1: "
+                "episode resets and graph replay require per-step state synchronization"
+            )
+        kwargs, recorded = super().match_settings(settings)
+        deterministic = kwargs.get("deterministic")
+        if deterministic is not None:
+            try:
+                if isinstance(deterministic, str):
+                    mode = wp.DeterministicMode[deterministic.upper()]
+                elif type(deterministic) is int:
+                    mode = wp.DeterministicMode(deterministic)
+                else:
+                    raise ValueError("expected an enum name or integer")
+            except (KeyError, ValueError) as error:
+                raise ValueError(
+                    "simulation.solver.settings.deterministic must be null, "
+                    "not_guaranteed (0), run_to_run (1), or gpu_to_gpu (2)"
+                ) from error
+            kwargs["deterministic"] = mode
+        return kwargs, recorded
 
 
 NEWTON_SOLVERS: dict[str, type[NewtonSolverAdapter]] = {
