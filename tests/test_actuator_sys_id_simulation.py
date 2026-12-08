@@ -397,7 +397,10 @@ def test_position_error_kernel_accumulates_all_worlds_and_samples():
     np.testing.assert_allclose(score_sums.numpy(), [0.0, 4.0])
 
 
-def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch):
+@pytest.mark.parametrize("owns_pipeline", [False, True])
+def test_newton_evaluator_restores_measured_pose_after_solver_reset(
+    monkeypatch, owns_pipeline
+):
     class FakeArray:
         def __init__(self, values):
             self.values = np.asarray(values, dtype=np.float32)
@@ -408,6 +411,7 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
     class FakeSolver:
         def __init__(self):
             self.reset_states = []
+            self.collision_pipeline: SimpleNamespace | None = None
 
         def reset(self, state):
             self.reset_states.append(state)
@@ -423,6 +427,12 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
         joint_qd=FakeArray([0.0, 0.0]),
     )
     solver = FakeSolver()
+    matching_resets = []
+    solver.collision_pipeline = (
+        SimpleNamespace(reset_contact_matching=lambda: matching_resets.append(True))
+        if owns_pipeline
+        else None
+    )
     context = SimpleNamespace(
         model=object(),
         solver=solver,
@@ -446,6 +456,7 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
     evaluator._reset(np.asarray([0.75], dtype=np.float32))
 
     assert solver.reset_states == [state]
+    assert matching_resets == ([True] if owns_pipeline else [])
     assert fk_calls == [
         (context.model, state.joint_q, state.joint_qd, state),
         (context.model, state_next.joint_q, state_next.joint_qd, state_next),

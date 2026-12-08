@@ -182,7 +182,24 @@ class ActuatorSysIdConfig(BaseConfig):
                 f"{dataset_dt} != {control_dt}"
             )
         if self.simulation.solver.type == "vbd":
+            solve = self.simulation.solver.settings.get(
+                "rigid_articulation_solve", "local"
+            )
             for group in self.joint_parameters:
+                armature = group.parameters.armature
+                if solve not in ("block_sparse_joints", "block_sparse_levels") and (
+                    armature.lower != 0 or armature.upper != 0
+                ):
+                    warnings.warn(
+                        "VBD ignores joint armature for joints "
+                        f"{', '.join(group.names)} unless "
+                        "simulation.solver.settings.rigid_articulation_solve is "
+                        "block_sparse_joints or block_sparse_levels. These modes "
+                        "support revolute armature inside articulations; otherwise "
+                        "pin armature bounds to zero.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
                 if group.controller.implementation == "native":
                     warnings.warn(
                         "VBD native PD ignores controller.clamps.effort_limit and "

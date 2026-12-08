@@ -420,6 +420,11 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         joint_qd[self._joint_dof_indices] = 0.0
         context = self._simulation_context
         context.solver.reset(context.state)
+        # Solver reset clears numeric history; the owned pipeline separately
+        # retains contact correspondence across discontinuous episode poses.
+        pipeline = getattr(context.solver, "collision_pipeline", None)
+        if pipeline is not None:
+            pipeline.reset_contact_matching()
         for actuation in self._actuations:
             actuation.reset(context.control)
         for state in (context.state, context.state_next):

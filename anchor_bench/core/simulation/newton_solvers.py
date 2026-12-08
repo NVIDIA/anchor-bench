@@ -113,7 +113,8 @@ class VBDAdapter(NewtonSolverAdapter):
         self, model: newton.Model, settings: Mapping[str, JsonValue]
     ) -> tuple[newton.solvers.SolverBase, dict[str, JsonValue]]:
         kwargs, recorded = self.match_settings(settings)
-        # VBD runs collision detection itself; its contact history needs matching.
+        # VBD runs collision detection itself. Enable matching for callers who
+        # opt into rigid_contact_history (False by default).
         pipeline = newton.CollisionPipeline(
             model, broad_phase="explicit", contact_matching="latest"
         )

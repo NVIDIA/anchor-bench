@@ -197,6 +197,10 @@ def test_model_rejects_non_finite_numbers(valid_config_data):
 
 
 def test_solver_settings_default_to_empty(valid_config_data):
+    valid_config_data["joint_parameters"][0]["parameters"]["armature"] = {
+        "lower": 0.0,
+        "upper": 0.0,
+    }
     valid_config_data["simulation"]["solver"] = {"type": "vbd"}
     with pytest.warns(UserWarning, match="VBD native PD ignores"):
         config = ActuatorSysIdConfig.model_validate(valid_config_data)
@@ -215,6 +219,10 @@ def test_solver_settings_default_to_empty(valid_config_data):
 def test_supported_controller_combinations_do_not_warn(
     valid_config_data, solver, implementation
 ):
+    valid_config_data["joint_parameters"][0]["parameters"]["armature"] = {
+        "lower": 0.0,
+        "upper": 0.0,
+    }
     valid_config_data["simulation"]["solver"] = {"type": solver}
     valid_config_data["joint_parameters"][0]["controller"]["implementation"] = (
         implementation
@@ -228,6 +236,10 @@ def test_supported_controller_combinations_do_not_warn(
 
 
 def test_vbd_warns_for_each_native_controller_group(valid_config_data):
+    valid_config_data["joint_parameters"][0]["parameters"]["armature"] = {
+        "lower": 0.0,
+        "upper": 0.0,
+    }
     valid_config_data["simulation"]["solver"] = {"type": "vbd"}
     template = valid_config_data["joint_parameters"][0]
     valid_config_data["joint_parameters"] = []
@@ -264,3 +276,34 @@ def test_old_mujoco_solver_fields_point_to_settings(valid_config_data, field):
 def test_controller_implementation_defaults_to_native(valid_config_data):
     config = ActuatorSysIdConfig.model_validate(valid_config_data)
     assert config.joint_parameters[0].controller.implementation == "native"
+
+
+@pytest.mark.parametrize("mode", [None, "local", "block_sparse_typo"])
+@pytest.mark.parametrize(
+    "bounds", [{"lower": 0.0, "upper": 0.8}, {"lower": 0.2, "upper": 0.2}]
+)
+def test_vbd_warns_when_armature_is_ignored(valid_config_data, mode, bounds):
+    valid_config_data["simulation"]["solver"] = {
+        "type": "vbd",
+        "settings": {} if mode is None else {"rigid_articulation_solve": mode},
+    }
+    group = valid_config_data["joint_parameters"][0]
+    group["controller"]["implementation"] = "external_implicit"
+    group["parameters"]["armature"] = bounds
+    with pytest.warns(UserWarning, match="VBD.*ignores.*armature.*hip, knee"):
+        ActuatorSysIdConfig.model_validate(valid_config_data)
+
+
+@pytest.mark.parametrize("mode", ["block_sparse_joints", "block_sparse_levels"])
+def test_vbd_sparse_modes_allow_armature(valid_config_data, mode):
+    valid_config_data["simulation"]["solver"] = {
+        "type": "vbd",
+        "settings": {"rigid_articulation_solve": mode},
+    }
+    valid_config_data["joint_parameters"][0]["controller"]["implementation"] = (
+        "external_implicit"
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ActuatorSysIdConfig.model_validate(valid_config_data)
+    assert caught == []
