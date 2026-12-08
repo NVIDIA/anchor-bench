@@ -80,6 +80,17 @@ def _evaluator(config: ActuatorSysIdConfig) -> NewtonPopulationEvaluator:
     return evaluator
 
 
+SOLVER_SETTINGS: dict[str, dict] = {
+    "warp_mujoco": {
+        "solver": "newton",
+        "integrator": "implicitfast",
+        "iterations": 10,
+        "ls_iterations": 4,
+    },
+    "vbd": {"iterations": 10},
+}
+
+
 def _config(
     asset: Path,
     *,
@@ -130,12 +141,7 @@ def _config(
                     "type": solver_type,
                     "settings": settings
                     if settings is not None
-                    else {
-                        "solver": "newton",
-                        "integrator": "implicitfast",
-                        "iterations": 10,
-                        "ls_iterations": 4,
-                    },
+                    else SOLVER_SETTINGS[solver_type],
                 },
             },
             "num_envs": 2,
@@ -150,7 +156,11 @@ def _config(
     )
 
 
-RUNTIMES = [("warp_mujoco", "native"), ("warp_mujoco", "external_implicit")]
+RUNTIMES = [
+    ("warp_mujoco", "native"),
+    ("warp_mujoco", "external_implicit"),
+    ("vbd", "external_implicit"),
+]
 
 
 def _candidate(*, stiffness: float = 40.0, armature: float = 0.1) -> Candidate:
@@ -294,6 +304,10 @@ def test_external_pd_runs_with_cuda_graph_capture(
 def test_candidate_updates_change_each_world_response(
     scalar_asset: Path, alternative: Candidate, solver_type: str, implementation: str
 ) -> None:
+    if solver_type == "vbd" and alternative == _candidate(armature=0.8):
+        pytest.skip(
+            "VBD local solve ignores all armature; block-sparse modes support revolute armature only"
+        )
     # Dropping notify_model_changed, broadcasting world zero, or caching the
     # first population must change these physical scores and final positions.
     config = _config(
@@ -664,6 +678,91 @@ def Xform "Slider"''',
     np.testing.assert_allclose(replay_mse, scores, rtol=1.0e-5, atol=1.0e-8)
     assert replay_solver.mj_model.opt.integrator == (0 if explicit_null else 3)
     assert replay_solver.mj_model.opt.solver == (1 if explicit_null else 2)
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+def test_vbd_revolute_armature_updates_follow_candidate_worlds(
+    scalar_asset: Path, solve: str
+) -> None:
+    """Sparse VBD must read each world's updated revolute rotor inertia."""
+    scalar_asset.write_text(
+        scalar_asset.read_text()
+        .replace("PhysicsPrismaticJoint", "PhysicsRevoluteJoint")
+        .replace('physics:axis = "X"', 'physics:axis = "Z"'),
+        encoding="utf-8",
+    )
+    config = _config(
+        scalar_asset,
+        solver_type="vbd",
+        settings={"iterations": 10, "rigid_articulation_solve": solve},
+    )
+    population = [_candidate(armature=0.0), _candidate(armature=0.8)]
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        trajectory = _trajectory(0.1, 0.0)
+        first = evaluator.evaluate(population, [trajectory]).copy()
+        q = evaluator._simulation_context.state.joint_q
+        assert q is not None
+        positions = q.numpy().copy()
+        swapped = evaluator.evaluate(population[::-1], [trajectory]).copy()
+        swapped_q = evaluator._simulation_context.state.joint_q
+        assert swapped_q is not None
+        swapped_positions = swapped_q.numpy().copy()
+    assert np.isfinite(first).all()
+    assert abs(first[0] - first[1]) > 1.0e-5
+    assert abs(positions[0] - positions[1]) > 1.0e-3
+    np.testing.assert_allclose(swapped, first[::-1], rtol=1.0e-5, atol=1.0e-8)
+    np.testing.assert_allclose(
+        swapped_positions, positions[::-1], rtol=1.0e-5, atol=1.0e-7
+    )
+
+
+def test_vbd_episode_reset_discards_owned_contact_matching(scalar_asset: Path) -> None:
+    """A new episode must not match contacts saved by the previous episode."""
+    source = scalar_asset.read_text()
+    carriage_end = source.index("\n    }", source.index('def Xform "carriage"'))
+    source = (
+        source[:carriage_end]
+        + """
+        def Cube "collider" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {
+            double size = 0.2
+        }
+"""
+        + source[carriage_end:]
+    )
+    source += """
+def Cube "floor" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {
+    double size = 2
+    double3 xformOp:translate = (0, 0, -0.15)
+    double3 xformOp:scale = (1, 1, 0.1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+}
+"""
+    scalar_asset.write_text(source, encoding="utf-8")
+    config = _config(
+        scalar_asset,
+        solver_type="vbd",
+        settings={"iterations": 10, "rigid_contact_history": True},
+        implementation="external_implicit",
+    )
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        context = evaluator._simulation_context
+        pipeline = context.solver.collision_pipeline
+        assert pipeline is not None
+        contacts = pipeline.contacts()
+        pipeline.collide(context.state, contacts)
+        pipeline.collide(context.state, contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        assert count > 0
+        matches = contacts.rigid_contact_match_index
+        assert matches is not None
+        assert np.any(matches.numpy()[:count] >= 0)
+        evaluator._reset(np.asarray([0.0], dtype=np.float32))
+        pipeline.collide(context.state, contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        assert count > 0
+        assert np.all(matches.numpy()[:count] == -1)
 
 
 @pytest.mark.parametrize("interval", [0, 3])
