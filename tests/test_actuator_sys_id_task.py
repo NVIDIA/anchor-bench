@@ -298,8 +298,11 @@ def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
     requested_context = {}
 
     class FakeContext:
-        def create_sysid_evaluator(self, task_config, parameter_space):
+        def create_sysid_evaluator(
+            self, task_config, parameter_space, *, trajectory_count
+        ):
             assert task_config is config
+            assert trajectory_count == 1
             return FakeEvaluator()
 
     def create_context(backend, usd_path, *, fixed_base):
@@ -387,6 +390,8 @@ def test_writes_fitted_parameters_and_generation_history(tmp_path):
     [
         ("warp-mujoco", {}, "Unknown Newton solver"),
         ("warp_mujoco", {"ls_iteration": 2}, r"settings\.ls_iteration"),
+        ("warp_mujoco", {"update_data_interval": 2}, "update_data_interval"),
+        ("warp_mujoco", {"deterministic": "unknown"}, "deterministic"),
     ],
 )
 def test_solver_errors_fail_before_dataset_loading(

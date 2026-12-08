@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from anchor_bench.core.simulation.newton_solvers import get_solver_adapter
 from anchor_bench.core.simulation.registry import create_simulation_context
 from anchor_bench.logging_utils import should_log_progress
 from anchor_bench.mlops import get_active_run
@@ -31,14 +32,17 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
         joint_names = [
             joint for group in self.config.joint_parameters for joint in group.names
         ]
-        parameter_space = create_parameter_space(self.config)
-        context = create_simulation_context(
-            self.config.simulation.type,
-            self.config.simulation.usd_path,
-            fixed_base=True,
+        # Check solver names and settings before dataset downloads or uploads.
+        # Full construction needs the trajectory count to size the parallel worlds.
+        solver_config = self.config.simulation.solver
+        adapter = get_solver_adapter(solver_config.type)
+        adapter.match_settings(
+            {
+                key: value
+                for key, value in solver_config.settings.items()
+                if key not in adapter.managed_arguments
+            }
         )
-        evaluator = context.create_sysid_evaluator(self.config, parameter_space)
-        # Validate and construct the runtime before dataset downloads or uploads.
         trajectories = load_trajectories(
             self.config.dataset,
             joint_names=joint_names,
@@ -46,6 +50,15 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
             upload_dataset=(
                 self.config.mlops.upload_dataset if self.config.mlops else False
             ),
+        )
+        parameter_space = create_parameter_space(self.config)
+        context = create_simulation_context(
+            self.config.simulation.type,
+            self.config.simulation.usd_path,
+            fixed_base=True,
+        )
+        evaluator = context.create_sysid_evaluator(
+            self.config, parameter_space, trajectory_count=len(trajectories)
         )
         optimizer = create_optimizer(self.config, parameter_space)
         objective = ActuatorSysIdObjective(

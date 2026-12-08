@@ -26,8 +26,8 @@ uv run anchor-bench \
   --output outputs/so101_actuator_sysid
 ```
 
-The configuration evaluates up to 100 CMA-ES generations across 64 replicated
-worlds and may stop earlier when it reaches the configured convergence target.
+The configuration evaluates up to 100 CMA-ES generations with a population of
+64 candidates and may stop earlier when it reaches the configured convergence target.
 The first run downloads the trajectories into the Hugging Face cache; later
 runs reuse the cached files.
 
@@ -89,9 +89,21 @@ both are 0.005 seconds. Joint names must be unique across parameter groups and
 must match the canonical names produced by the dataset loader and authored in
 the USD.
 
-Optional top-level settings include `num_envs`, `buffer_time`, `seed`,
-`output_dir`, descriptive tags, and an [`mlops` block](mlops.md). The CMA-ES
-population contains at least two environments; `num_envs` defaults to 64.
+Optional top-level settings include `num_envs`, `trajectory_batch_size`,
+`buffer_time`, `seed`, `output_dir`, descriptive tags, and an
+[`mlops` block](mlops.md). `num_envs` is the CMA-ES population size: at least
+two, defaulting to 64.
+
+Each generation replays every trajectory for every candidate in parallel: one
+Newton world per (candidate, trajectory) pair, so the simulation holds
+`num_envs × slots` worlds. `slots` is the number of trajectories when
+`trajectory_batch_size` is omitted; otherwise, it is the configured batch
+size capped at the number of trajectories. Trajectories of different lengths
+step together; a shorter one holds its last command and stops contributing to
+the score once it ends. `trajectory_batch_size` defaults to all trajectories in
+one rollout. Set it lower when that many worlds do not fit in GPU memory; the
+trajectories are then replayed in batches of that size, with the same
+objective.
 `buffer_time` excludes an aligned prefix of each recorded trajectory from the
 objective while still replaying its commands, allowing the simulated state to
 settle without advancing it ahead of the measurements.
@@ -114,7 +126,10 @@ shape attributes are read from the USD (for example
 that sublayers it. To support another Newton solver, subclass
 `NewtonSolverAdapter` (in `anchor_bench/core/simulation/newton_solvers.py`),
 override only the lifecycle steps that differ from the defaults, and add the
-class to `NEWTON_SOLVERS`.
+class to `NEWTON_SOLVERS`. Solver names and settings are checked before
+loading trajectories. Full solver construction follows dataset loading because
+its world count depends on the trajectory count; model-dependent constructor
+errors are reported then.
 
 MuJoCo requires `use_mujoco_contacts: true` (the default); `false` and `null`
 are rejected because the simulation context does not populate external contacts
@@ -182,6 +197,10 @@ The runtime loads the configured trajectories, evaluates optimizer candidates
 in the simulator selected by `simulation.type`, and stops when the optimizer
 reaches its iteration or convergence condition.
 
+A Newton simulation context supports one system identification evaluator.
+Constructing a second evaluator on the same context raises an error to preserve
+its simulation hooks. Reuse the evaluator across optimizer generations.
+
 ## Add another simulator
 
 System identification creates the `SimulationContext` registered for
@@ -190,6 +209,8 @@ and asks it for an evaluator. To support another simulator:
 
 1. Subclass `SimulationContext` and override `create_sysid_evaluator()` to
    return a `PopulationEvaluator` that scores candidates in that simulator.
+   Accept the keyword-only `trajectory_count` argument, the number of episodes
+   each evaluation replays, and use it to size parallel resources if needed.
 2. Optionally override `PopulationEvaluator.export_model()` to write the fitted
    model; the default writes nothing.
 3. Optionally override `PopulationEvaluator.run_summary()` to add fields to
