@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import newton
 import numpy as np
+import pytest
 import warp as wp
 
 from anchor_bench.tasks.actuator_sys_id.newton_actuation import (
@@ -180,7 +181,8 @@ def test_external_pd_without_mempool_declines_graph_capture(monkeypatch):
     assert not actuation.is_graphable()
 
 
-def test_reused_bias_matches_public_inverse_dynamics_at_moving_states():
+@pytest.mark.parametrize("damping", [(0.0, 0.0), (3.0, 7.0)])
+def test_reused_bias_matches_public_inverse_dynamics_at_moving_states(damping):
     builder = newton.ModelBuilder()
     links = [
         builder.add_link(
@@ -209,6 +211,8 @@ def test_reused_bias_matches_public_inverse_dynamics_at_moving_states():
         effort_limits=[100.0, 100.0],
     )
     state, control = model.state(), model.control()
+    assert model.joint_damping is not None
+    model.joint_damping.assign(damping)
     reference = model.state()
     gravity = wp.zeros(2, dtype=float, device="cpu")
     coriolis = wp.zeros_like(gravity)
@@ -233,8 +237,215 @@ def test_reused_bias_matches_public_inverse_dynamics_at_moving_states():
         actuation.before_substep(state, control, 0.01)
         np.testing.assert_allclose(
             actuation._bias.numpy(),
-            gravity.numpy() + coriolis.numpy(),
+            gravity.numpy() + coriolis.numpy() + np.asarray(damping) * qd,
             rtol=1e-5,
             atol=1e-6,
         )
         np.testing.assert_array_equal(state.body_q.numpy(), before_body_q)
+
+
+def _sliding_model(damping, *, worlds=1):
+    """Unit masses on collinear slides give an independently known mass matrix."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    joints = []
+    parent = -1
+    for value in damping:
+        body = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        joints.append(
+            template.add_joint_prismatic(
+                parent=parent,
+                child=body,
+                axis=(1.0, 0.0, 0.0),
+                damping=value,
+                target_ke=0.0,
+                target_kd=0.0,
+                limit_lower=-10.0,
+                limit_upper=10.0,
+            )
+        )
+        parent = body
+    template.add_articulation(joints)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.replicate(template, copy_count=worlds)
+    return builder.finalize(device="cpu")
+
+
+@pytest.mark.parametrize("dof_count", [1, 2])
+@pytest.mark.parametrize("passive_damping", [0.0, 20.0])
+@pytest.mark.parametrize("saturated", [False, True])
+def test_external_pd_matches_linear_implicit_damped_physics(
+    dof_count, passive_damping, saturated
+):
+    """The returned effort must satisfy PD at the actual implicitfast next state."""
+    dt = 0.05
+    damping = np.asarray([passive_damping, passive_damping / 2.0][:dof_count])
+    model = _sliding_model(damping)
+    state, next_state, control = model.state(), model.state(), model.control()
+    q = np.asarray([0.1, -0.2][:dof_count])
+    velocity = np.asarray([2.0, -1.0][:dof_count])
+    target = np.asarray([0.7, 0.3][:dof_count])
+    kp = np.asarray([100.0, 70.0][:dof_count])
+    kd = np.asarray([4.0, 3.0][:dof_count])
+    limits = np.full(dof_count, 1000.0)
+    if saturated:
+        limits[0] = 35.0 if passive_damping else 20.0
+    indices = np.arange(dof_count).reshape(1, dof_count)
+    actuation = ExternalImplicitPD(
+        model,
+        joint_names=[str(i) for i in range(dof_count)],
+        q_indices=indices,
+        dof_indices=indices,
+        target_indices=indices,
+        effort_limits=limits.tolist(),
+    )
+    actuation.apply_population(
+        [{str(i): {"stiffness": kp[i], "damping": kd[i]} for i in range(dof_count)}]
+    )
+    assert state.joint_q is not None and state.joint_qd is not None
+    assert control.joint_target_q is not None and control.joint_f is not None
+    state.joint_q.assign(q)
+    state.joint_qd.assign(velocity)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    control.joint_target_q.assign(target)
+    solver = newton.solvers.SolverMuJoCo(
+        model,
+        integrator="implicitfast",
+        solver="newton",
+        iterations=100,
+        ls_iterations=20,
+        disable_contacts=True,
+    )
+
+    # Independent momentum equation: (M + h*D)*v_next = M*v + h*tau.
+    # Substitute the PD law only on the free DOFs; the first saturated DOF
+    # instead supplies a constant effort to the coupled momentum equation.
+    mass = (
+        np.asarray([[1.0]]) if dof_count == 1 else np.asarray([[2.0, 1.0], [1.0, 1.0]])
+    )
+    drive_force = kp * (target - q)
+    velocity_gain = kd + dt * kp
+    free_gain = velocity_gain.copy()
+    rhs_effort = drive_force.copy()
+    if saturated:
+        free_gain[0] = 0.0
+        rhs_effort[0] = limits[0]
+    expected_velocity = np.linalg.solve(
+        mass + dt * np.diag(damping + free_gain),
+        mass @ velocity + dt * rhs_effort,
+    )
+    raw_effort = drive_force - velocity_gain * expected_velocity
+    if saturated:
+        assert raw_effort[0] > limits[0]
+    expected_effort = np.clip(raw_effort, -limits, limits)
+
+    actuation.before_substep(state, control, dt)
+    np.testing.assert_allclose(
+        control.joint_f.numpy(), expected_effort, rtol=2e-5, atol=1e-5
+    )
+    solver.step(state, next_state, control, None, dt)
+    assert next_state.joint_q is not None and next_state.joint_qd is not None
+    np.testing.assert_allclose(
+        next_state.joint_qd.numpy(), expected_velocity, rtol=2e-5
+    )
+    np.testing.assert_allclose(
+        next_state.joint_q.numpy(), q + dt * expected_velocity, rtol=2e-5
+    )
+    np.testing.assert_allclose(
+        control.joint_f.numpy(),
+        np.clip(
+            kp * (target - next_state.joint_q.numpy())
+            - kd * next_state.joint_qd.numpy(),
+            -limits,
+            limits,
+        ),
+        rtol=2e-5,
+        atol=1e-5,
+    )
+
+
+def test_external_pd_refreshes_each_world_passive_parameters_without_mutating_physics():
+    model = _sliding_model([0.0], worlds=2)
+    indices = np.asarray([[0], [1]])
+    actuation = ExternalImplicitPD(
+        model,
+        joint_names=["slide"],
+        q_indices=indices,
+        dof_indices=indices,
+        target_indices=indices,
+        effort_limits=[1000.0],
+    )
+    actuation.apply_population(
+        [
+            {"slide": {"stiffness": 100.0, "damping": 4.0}},
+            {"slide": {"stiffness": 70.0, "damping": 3.0}},
+        ]
+    )
+    state, control = model.state(), model.control()
+    assert state.joint_q is not None and state.joint_qd is not None
+    assert control.joint_target_q is not None and control.joint_f is not None
+    q, velocity, target = (
+        np.asarray([0.1, -0.2]),
+        np.asarray([2.0, -1.0]),
+        np.asarray([0.7, 0.3]),
+    )
+    kp, kd = np.asarray([100.0, 70.0]), np.asarray([4.0, 3.0])
+    state.joint_q.assign(q)
+    state.joint_qd.assign(velocity)
+    control.joint_target_q.assign(target)
+    physical_armature = model.joint_armature
+    physical_damping = model.joint_damping
+    assert physical_armature is not None and physical_damping is not None
+    for dt, armature, damping in (
+        (0.05, [0.2, 0.4], [20.0, 5.0]),
+        (0.02, [0.6, 0.0], [4.0, 30.0]),
+        (0.05, [0.2, 0.4], [20.0, 5.0]),
+    ):
+        physical_armature.assign(armature)
+        physical_damping.assign(damping)
+        control.joint_f.zero_()
+        mass = 1.0 + np.asarray(armature)
+        expected_velocity = (mass * velocity + dt * kp * (target - q)) / (
+            mass + dt * (np.asarray(damping) + kd) + dt**2 * kp
+        )
+        expected_effort = (
+            kp * (target - q - dt * expected_velocity) - kd * expected_velocity
+        )
+        actuation.before_substep(state, control, dt)
+        np.testing.assert_allclose(control.joint_f.numpy(), expected_effort, rtol=2e-5)
+        assert model.joint_armature is physical_armature
+        assert model.joint_damping is physical_damping
+        np.testing.assert_allclose(physical_armature.numpy(), armature)
+        np.testing.assert_allclose(physical_damping.numpy(), damping)
+
+
+def test_external_pd_includes_damping_on_uncontrolled_coupled_dofs():
+    model = _sliding_model([20.0, 10.0])
+    indices = np.asarray([[1]])
+    actuation = ExternalImplicitPD(
+        model,
+        joint_names=["slide_b"],
+        q_indices=indices,
+        dof_indices=indices,
+        target_indices=indices,
+        effort_limits=[1000.0],
+    )
+    actuation.apply_population([{"slide_b": {"stiffness": 70.0, "damping": 3.0}}])
+    state, control = model.state(), model.control()
+    assert state.joint_q is not None and state.joint_qd is not None
+    assert control.joint_target_q is not None and control.joint_f is not None
+    state.joint_q.assign([0.1, -0.2])
+    state.joint_qd.assign([2.0, -1.0])
+    control.joint_target_q.assign([0.7, 0.3])
+    dt = 0.05
+    mass = np.asarray([[2.0, 1.0], [1.0, 1.0]])
+    expected_velocity = np.linalg.solve(
+        mass + dt * np.diag([20.0, 10.0 + 3.0 + dt * 70.0]),
+        mass @ np.asarray([2.0, -1.0]) + dt * np.asarray([0.0, 70.0 * 0.5]),
+    )
+    expected_effort = (
+        70.0 * (0.5 - dt * expected_velocity[1]) - 3.0 * expected_velocity[1]
+    )
+    actuation.before_substep(state, control, dt)
+    np.testing.assert_allclose(
+        control.joint_f.numpy(), [0.0, expected_effort], rtol=2e-5
+    )
