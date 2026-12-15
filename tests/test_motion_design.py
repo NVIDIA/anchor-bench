@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import yaml
+from pypdf import PdfReader
 
 from anchor_bench.tasks.motion_design.__main__ import (
     JOINTS,
@@ -78,7 +79,36 @@ def test_cold_start_proposes_commands_without_claiming_measured_information(tmp_
     assert len(report["generated_additions"]) == 3
 
 
-def test_cli_cold_start(tmp_path, monkeypatch):
+def test_report_elbow_uncertainty_uses_full_inverse():
+    from anchor_bench.tasks.motion_design.report import parameter_gains
+
+    base = np.eye(5)
+    base[0, 1] = base[1, 0] = 0.5
+    extra = np.diag([3, 0, 0, 0, 0])
+    scores = {"chirp": base[None], "extra": extra[None]}
+    gains = parameter_gains(scores, ["chirp"], 0)
+    assert set(gains) == {"extra"}
+    # Coupling reduces uncertainty even for the second, unexcited parameter.
+    np.testing.assert_allclose(gains["extra"], 100 * (1 - np.sqrt([0.2, 0.8, 1, 1, 1])))
+    assert not parameter_gains(scores, None, 0)
+    assert not parameter_gains(scores, ["extra"], 0)
+
+
+def _check_contents(path, expected):
+    reader = PdfReader(path)
+    page = reader.pages[1]
+    assert "Baseline and recommended motions" in page.extract_text()
+    destinations = []
+    for ref in page.annotations or []:
+        link = ref.get_object()
+        assert link["/Subtype"] == "/Link"
+        number = reader.get_page_number(link["/Dest"][0].get_object())
+        assert number is not None
+        destinations.append(number + 1)
+    assert destinations == expected
+
+
+def test_report_cli_cold_start(tmp_path, monkeypatch):
     from anchor_bench.tasks.motion_design.__main__ import main
 
     monkeypatch.setattr(
@@ -106,6 +136,9 @@ def test_cli_cold_start(tmp_path, monkeypatch):
     artifacts = directory / "motion_profiler"
     assert (artifacts / "profiles.csv").exists()
     assert (artifacts / "fisher.json").exists()
+    pdf = artifacts / f"so101_{directory.name}.pdf"
+    assert pdf.read_bytes().startswith(b"%PDF-")
+    _check_contents(pdf, [1, 3, 4, 5])
     assert (artifacts / "proposed_motion.csv").exists()
     main()
     assert list(root.iterdir()) == [directory]
@@ -124,7 +157,7 @@ def test_cli_cold_start(tmp_path, monkeypatch):
     assert len(list(root.iterdir())) == 2
 
 
-def test_chirp_and_heldout(tmp_path):
+def test_report_with_chirp_and_heldout(tmp_path):
     t = np.arange(500) * 0.02
     paths = []
     for label in ["train-chirp-sweep", "heldout-test"]:
@@ -155,7 +188,20 @@ def test_chirp_and_heldout(tmp_path):
     for data in original["recording_diagnostics"].values():
         assert set(data) == set(JOINTS)
         assert all(j["samples"] == 490 for j in data.values())
+    assert not list(tmp_path.glob("*.pdf"))
+    assert run(paths, tmp_path, report_hash="0123abcd") == original
     assert not (tmp_path / "proposed_motion.csv").exists()
+    pdf = next(tmp_path.glob("so101_*.pdf"))
+    assert len(PdfReader(pdf).pages) == 14
+    _check_contents(pdf, [1, *range(3, 15)])
+    pages = PdfReader(pdf).pages
+    assert "parameter uncertainty" in pages[2].extract_text()
+    assert "Time (s)" in pages[3].extract_text()
+    assert "(°)" in pages[3].extract_text()
+    assert (
+        "heldout-test"
+        not in pd.read_csv(tmp_path / "additional_profiles.csv").recording.to_list()
+    )
 
 
 def test_local_cli_rejects_unmatched_files(tmp_path, monkeypatch):
@@ -253,6 +299,11 @@ def test_explicit_run_directory_preserves_sibling_outputs(tmp_path, monkeypatch)
     assert (tmp_path / "config.yaml").is_file()
     assert (tmp_path / "motion_profiler" / "fisher.json").is_file()
     assert not (tmp_path / "fisher.json").exists()
+    config = MotionDesignConfig.model_validate(
+        yaml.safe_load((tmp_path / "config.yaml").read_text())
+    )
+    digest = hashlib.sha256(config.model_dump_json().encode()).hexdigest()[:8]
+    assert (tmp_path / "motion_profiler" / f"so101_{digest}.pdf").is_file()
     assert pilot.read_text() == "existing results"
 
 
@@ -324,8 +375,10 @@ def test_invalid_pack_units_rejected_before_outputs(tmp_path, monkeypatch, axis,
     assert not (tmp_path / "run").exists()
 
 
-def test_failed_run_preserves_published_results(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["propose", "write_report"])
+def test_failed_run_preserves_published_results(tmp_path, monkeypatch, failure):
     from anchor_bench.tasks.motion_design import __main__ as cli
+    from anchor_bench.tasks.motion_design import report
 
     monkeypatch.setattr(
         "sys.argv", ["profiler", "--cold-start", "--output", str(tmp_path)]
@@ -344,7 +397,7 @@ def test_failed_run_preserves_published_results(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise RuntimeError("failed after writing profiles")
 
-    monkeypatch.setattr(cli, "propose", fail)
+    monkeypatch.setattr(cli if failure == "propose" else report, failure, fail)
     monkeypatch.setattr(
         "sys.argv",
         [

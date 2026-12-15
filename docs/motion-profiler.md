@@ -92,6 +92,7 @@ outputs/actuator_sys_id/<config-hash>/
 ├── config.yaml
 └── motion_profiler/
     ├── fisher.json
+    ├── so101_<config-hash>.pdf
     ├── additional_profiles.csv
     ├── profiles.csv
     └── proposed_motion.csv       (only when additional data are needed)
@@ -145,6 +146,21 @@ the current CSV and JSON files. Add
 Use `--output-root /path/to/runs` to keep the hash under another parent.
 Use `--output /path/to/run` to bypass hashing. The profiler writes its files
 to `/path/to/run/motion_profiler/` and saves `/path/to/run/config.yaml`.
+
+## Read the generated PDF
+
+The CLI generates `so101_<config-hash>.pdf` locally alongside the CSVs.
+Page 2 shows the measured baseline and links to the ranked additions,
+command traces, recording scores, Fisher assumptions and joint diagnostics.
+Angles are displayed in degrees and time in seconds. Input data and commands
+keep their original units. The score is dimensionless. Rates use valid seconds.
+
+The sensitivity heatmaps compare adding each recording separately to the
+entire measured baseline. They require a full-rank baseline block and
+use its unregularized inverse. Red is below 1% reduction in standard error,
+yellow spans 1% through 1.5%, and green is above 1.5%. Held-out rows are
+diagnostic only. The sequential recommendations on page 3 instead use
+the identity regularization and account for earlier picks.
 
 ## Use your own SO101 recordings
 

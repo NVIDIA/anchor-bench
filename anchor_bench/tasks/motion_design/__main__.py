@@ -222,6 +222,8 @@ def run(
     pack=Path("examples/trajectory/so101_motion_pack.yaml"),
     *,
     design=None,
+    report_hash=None,
+    source=None,
 ):
     design = design or choose_baseline(files, load_design())
     target = design.fisher.target
@@ -336,6 +338,10 @@ def run(
     (output / "fisher.json").write_text(
         json.dumps(report, indent=2, allow_nan=False) + "\n"
     )
+    if report_hash is not None:
+        from .report import write_report
+
+        write_report(report_hash, output, scores, report, pack, source, PREFIX, design)
     return report
 
 
@@ -488,7 +494,12 @@ def main():
         stage.mkdir()
         write_yaml(stage / "config.yaml", config.model_dump(mode="json"))
         report = run(
-            files, stage / "motion_profiler", args.proposal_pack, design=config.design
+            files,
+            stage / "motion_profiler",
+            args.proposal_pack,
+            design=config.design,
+            report_hash=config_hash(config),
+            source=source,
         )
         publish_run(stage, run_dir)
     output = run_dir / "motion_profiler"
