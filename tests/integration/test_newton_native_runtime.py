@@ -805,6 +805,78 @@ def Xform "Slider"''',
 
 
 @pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+def test_sparse_vbd_rejects_prismatic_armature_during_initialization(
+    scalar_asset: Path, solve: str
+) -> None:
+    config = _config(
+        scalar_asset,
+        solver_type="vbd",
+        settings={"iterations": 10, "rigid_articulation_solve": solve},
+    )
+    # Even an initial zero must not allow subsequent ineffective fitted values.
+    config.joint_parameters[0].parameters.armature.initial = 0.0
+    with (
+        wp.ScopedDevice("cpu"),
+        pytest.raises(
+            ValueError, match=r"joint_parameters\[0\]\.parameters\.armature.*slide"
+        ),
+    ):
+        _evaluator(config)
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+def test_sparse_vbd_accepts_prismatic_armature_pinned_to_zero(
+    scalar_asset: Path, solve: str
+) -> None:
+    config = _config(
+        scalar_asset,
+        solver_type="vbd",
+        settings={"iterations": 10, "rigid_articulation_solve": solve},
+    )
+    armature = config.joint_parameters[0].parameters.armature
+    armature.lower = armature.upper = armature.initial = 0.0
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        scores = evaluator.evaluate(
+            [_candidate(armature=0.0), _candidate(stiffness=80.0, armature=0.0)],
+            [_trajectory(0.1, 0.0)],
+        )
+    assert np.isfinite(scores).all()
+    assert abs(scores[0] - scores[1]) > 1.0e-5
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+def test_sparse_vbd_revalidates_finalized_model_armature(
+    scalar_asset: Path, solve: str
+) -> None:
+    config = _config(
+        scalar_asset,
+        solver_type="vbd",
+        settings={"iterations": 10, "rigid_articulation_solve": solve},
+    )
+    armature = config.joint_parameters[0].parameters.armature
+    armature.lower = armature.upper = armature.initial = 0.0
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        widened = config.model_copy(deep=True)
+        widened.joint_parameters[0].parameters.armature.upper = 1.0
+        with pytest.raises(RuntimeError, match="only one system identification"):
+            _evaluator(widened)
+        # The context owns one evaluator. Exercise finalized-model validation
+        # directly so this branch remains covered without replacing its owner.
+        evaluator.config = widened
+        with pytest.raises(ValueError, match=r"parameters\.armature.*slide"):
+            evaluator._validate_vbd_armature(evaluator._simulation_context.model)
+        evaluator.config = config
+        scores = evaluator.evaluate(
+            [_candidate(armature=0.0), _candidate(stiffness=80.0, armature=0.0)],
+            [_trajectory(0.1, 0.0)],
+        )
+    assert np.isfinite(scores).all()
+    assert abs(scores[0] - scores[1]) > 1.0e-5
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
 def test_vbd_revolute_armature_updates_follow_candidate_worlds(
     scalar_asset: Path, solve: str
 ) -> None:
@@ -823,6 +895,12 @@ def test_vbd_revolute_armature_updates_follow_candidate_worlds(
     population = [_candidate(armature=0.0), _candidate(armature=0.8)]
     with wp.ScopedDevice("cpu"):
         evaluator = _evaluator(config)
+        changed_bounds = config.model_copy(deep=True)
+        changed_bounds.joint_parameters[0].parameters.armature.upper = 2.0
+        with pytest.raises(RuntimeError, match="only one system identification"):
+            _evaluator(changed_bounds)
+        evaluator.config = changed_bounds
+        evaluator._validate_vbd_armature(evaluator._simulation_context.model)
         trajectory = _trajectory(0.1, 0.0)
         first = evaluator.evaluate(population, [trajectory]).copy()
         q = evaluator._simulation_context.state.joint_q

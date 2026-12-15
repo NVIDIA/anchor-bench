@@ -97,8 +97,8 @@ def _advance_step(
 
 @dataclass(frozen=True)
 class _TrajectoryBatch:
-    commands: np.ndarray
-    measured: np.ndarray
+    commands: tuple[np.ndarray, ...]
+    measured: tuple[np.ndarray, ...]
     last_step: np.ndarray
     score_end: np.ndarray
     initial: np.ndarray
@@ -198,6 +198,8 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             solver_settings=solver.settings,
         )
         model = context.model
+        # Reused contexts skip the template callback, but bounds may have changed.
+        self._validate_vbd_armature(model)
         (
             self._joint_q_indices,
             self._joint_dof_indices,
@@ -314,11 +316,11 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         )
 
     def _allocate_trajectory_buffers(self, step_capacity: int) -> None:
-        self._batch_cache.clear()
-        self._uploaded_batch = None
         shape = (self.trajectory_slots, step_capacity, len(self.joint_names))
-        self._commands = wp.zeros(shape, dtype=wp.float32, device=self._device)
-        self._measured = wp.zeros(shape, dtype=wp.float64, device=self._device)
+        commands = wp.zeros(shape, dtype=wp.float32, device=self._device)
+        measured = wp.zeros(shape, dtype=wp.float64, device=self._device)
+        self._commands, self._measured = commands, measured
+        self._uploaded_batch = None
         # The interval hook binds these arrays, so re-registering it drops any
         # graph captured against the previous allocation.
         self._simulation_context.set_after_interval(self._after_interval)
@@ -343,12 +345,60 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         )
         return (self.config.type, joint_configuration)
 
+    def _validate_vbd_armature(
+        self, source: newton.ModelBuilder | newton.Model
+    ) -> None:
+        solver = self.config.simulation.solver
+        if solver.type != "vbd" or solver.settings.get(
+            "rigid_articulation_solve"
+        ) not in (
+            "block_sparse_joints",
+            "block_sparse_levels",
+        ):
+            return
+        if isinstance(source, newton.ModelBuilder):
+            labels = source.joint_label
+            joint_types = source.joint_type
+            articulations = source.joint_articulation
+        else:
+            if (
+                source.joint_type is None
+                or source.joint_articulation is None
+                or source.joint_world is None
+            ):
+                raise RuntimeError(
+                    "Newton model does not expose joint support metadata"
+                )
+            # Worlds are identical replicas; select one to keep label matching unique.
+            indices = np.flatnonzero(source.joint_world.numpy() == 0)
+            labels = [source.joint_label[index] for index in indices]
+            joint_types = source.joint_type.numpy()[indices]
+            articulations = source.joint_articulation.numpy()[indices]
+        for group_index, group in enumerate(self.config.joint_parameters):
+            armature = group.parameters.armature
+            if armature.lower == 0 and armature.upper == 0:
+                continue
+            for joint in group.names:
+                joint_index = _matching_label(labels, joint)
+                if (
+                    joint_types[joint_index] != newton.JointType.REVOLUTE
+                    or articulations[joint_index] < 0
+                ):
+                    raise ValueError(
+                        f"joint_parameters[{group_index}].parameters.armature "
+                        f"for joint {joint!r} ({labels[joint_index]!r}): "
+                        "VBD sparse solves support nonzero armature only for "
+                        "revolute joints inside an articulation; pin both "
+                        "armature bounds to zero."
+                    )
+
     def _configure_template(
         self,
         template: newton.ModelBuilder,
         indices: Dict[str, Tuple[int, int]],
         initial: Candidate,
     ) -> None:
+        self._validate_vbd_armature(template)
         position_mode = int(newton.JointTargetMode.POSITION)
         effort_mode = int(newton.JointTargetMode.EFFORT)
         for joint in self.joint_names:
@@ -495,8 +545,15 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             prepared = self._prepare_batch(batch, steps)
             self._batch_cache[key] = prepared
         if self._uploaded_batch is not prepared:
-            self._commands.assign(prepared.commands)
-            self._measured.assign(prepared.measured)
+            # A failed copy may already have overwritten part of the previous
+            # batch. Invalidate it before the first write so any retry uploads.
+            self._uploaded_batch = None
+            for slot, (commands, measured) in enumerate(
+                zip(prepared.commands, prepared.measured)
+            ):
+                count = commands.shape[0]
+                self._commands[slot, :count].assign(commands)
+                self._measured[slot, :count].assign(measured)
             self._last_step.assign(prepared.last_step)
             self._score_end.assign(prepared.score_end)
             self._uploaded_batch = prepared
@@ -509,24 +566,33 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
     ) -> _TrajectoryBatch:
         """Prepare owned host arrays once for each immutable trajectory batch."""
 
-        shape = self._commands.shape
-        commands = np.zeros(shape, dtype=np.float32)
-        measured = np.zeros(shape, dtype=np.float64)
+        commands = []
+        measured = []
         last_step = np.zeros(self.trajectory_slots, dtype=np.int32)
         score_end = np.zeros(self.trajectory_slots, dtype=np.int32)
-        initial = np.empty((self.trajectory_slots, shape[2]), dtype=np.float32)
+        initial = np.empty(
+            (self.trajectory_slots, len(self.joint_names)), dtype=np.float32
+        )
         for slot in range(self.trajectory_slots):
             # Unused slots in a final partial batch replay a real trajectory
             # but score nothing.
             index = slot if slot < len(batch) else 0
             trajectory = batch[index]
             count = steps[index]
-            commands[slot, :count] = self._delayed_commands(trajectory)[:count]
-            measured[slot, :count] = trajectory.measured_position[1:]
+            if slot < len(batch):
+                commands.append(
+                    np.array(self._delayed_commands(trajectory)[:count], copy=True)
+                )
+                measured.append(np.array(trajectory.measured_position[1:], copy=True))
+            else:
+                commands.append(commands[0])
+                measured.append(measured[0])
             last_step[slot] = count - 1
             score_end[slot] = count if slot < len(batch) else 0
             initial[slot] = trajectory.measured_position[0]
-        return _TrajectoryBatch(commands, measured, last_step, score_end, initial)
+        return _TrajectoryBatch(
+            tuple(commands), tuple(measured), last_step, score_end, initial
+        )
 
     def _delayed_commands(self, trajectory: Trajectory) -> np.ndarray:
         commanded = np.asarray(trajectory.commanded_position, dtype=np.float32)

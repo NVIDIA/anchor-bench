@@ -13,7 +13,7 @@ import pytest
 import warp as wp
 
 from anchor_bench.core.simulation.newton import NewtonSimulationContext
-from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
+from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig, Bound
 from anchor_bench.tasks.actuator_sys_id import simulation as simulation_module
 from anchor_bench.tasks.actuator_sys_id import usd as usd_module
 from anchor_bench.tasks.actuator_sys_id.model import Candidate, Trajectory
@@ -155,6 +155,100 @@ def test_builder_joint_mapping_handles_final_joint_without_end_sentinel():
     )
 
     assert _builder_joint_indices(builder, ["hip"]) == {"hip": (0, 0)}
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+@pytest.mark.parametrize(
+    ("joint_type", "articulated"),
+    [("prismatic", True), ("prismatic", False), ("revolute", False)],
+)
+@pytest.mark.parametrize(
+    "armature_bounds",
+    [
+        {"lower": 0.0, "upper": 0.1, "initial": 0.0},
+        {"lower": 0.1, "upper": 0.1},
+    ],
+    ids=["initial-zero", "pinned-nonzero"],
+)
+def test_sparse_vbd_rejects_unsupported_armature_bounds(
+    tmp_path, solve, joint_type, articulated, armature_bounds
+):
+    # Checking only the initial candidate misses an ineffective fitted parameter.
+    config = _config(tmp_path)
+    config.simulation.solver.type = "vbd"
+    config.simulation.solver.settings = {"rigid_articulation_solve": solve}
+    config.joint_parameters[0].parameters.armature = Bound.model_validate(
+        armature_bounds
+    )
+    builder = _scalar_template(joint_type, articulated)
+    evaluator = _template_evaluator(config)
+
+    with pytest.raises(
+        ValueError,
+        match=r"joint_parameters\[0\]\.parameters\.armature.*hip.*revolute.*articulation",
+    ):
+        evaluator._configure_template(
+            builder,
+            _builder_joint_indices(builder, ["hip"]),
+            evaluator.parameter_space.decode(
+                evaluator.parameter_space.initial_normalized
+            ),
+        )
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+@pytest.mark.parametrize(
+    ("joint_type", "articulated", "armature"),
+    [
+        ("revolute", True, 0.1),
+        ("revolute", True, 0.0),
+        ("revolute", False, 0.0),
+        ("prismatic", True, 0.0),
+        ("prismatic", False, 0.0),
+    ],
+)
+def test_sparse_vbd_preserves_supported_or_zero_armature(
+    tmp_path, solve, joint_type, articulated, armature
+):
+    config = _config(tmp_path)
+    config.simulation.solver.type = "vbd"
+    config.simulation.solver.settings = {"rigid_articulation_solve": solve}
+    bounds = config.joint_parameters[0].parameters.armature
+    bounds.lower = bounds.upper = armature
+    builder = _scalar_template(joint_type, articulated)
+    evaluator = _template_evaluator(config)
+
+    evaluator._configure_template(
+        builder,
+        _builder_joint_indices(builder, ["hip"]),
+        evaluator.parameter_space.decode(evaluator.parameter_space.initial_normalized),
+    )
+
+    assert builder.joint_armature == [armature]
+    assert builder.joint_target_ke == [15.0]
+
+
+def _scalar_template(joint_type, articulated):
+    builder = newton.ModelBuilder()
+    body = builder.add_link(mass=1.0)
+    add_joint = (
+        builder.add_joint_revolute
+        if joint_type == "revolute"
+        else builder.add_joint_prismatic
+    )
+    joint = add_joint(-1, body, label="/robot/hip")
+    if articulated:
+        builder.add_articulation([joint])
+    return builder
+
+
+def _template_evaluator(config):
+    evaluator = NewtonPopulationEvaluator.__new__(NewtonPopulationEvaluator)
+    evaluator.config = config
+    evaluator.joint_names = ["hip"]
+    evaluator._group_by_joint = {"hip": config.joint_parameters[0]}
+    evaluator.parameter_space = create_parameter_space(config)
+    return evaluator
 
 
 def test_actuator_config_rejects_dataset_timestep_mismatch(tmp_path):
@@ -682,7 +776,7 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
     original_assign = wp.array.assign
 
     def track_assign(array, values):
-        if array is evaluator._commands or array is evaluator._measured:
+        if array.ptr in (evaluator._commands.ptr, evaluator._measured.ptr):
             uploads.append(array)
         return original_assign(array, values)
 
@@ -748,3 +842,169 @@ def test_external_controller_warns_about_ignored_velocity_limit(tmp_path):
     data["joint_parameters"][0]["controller"]["implementation"] = "external_implicit"
     with pytest.warns(UserWarning, match="velocity_limit.*not applied"):
         ActuatorSysIdConfig.model_validate(data)
+
+
+def _cache_evaluator(monkeypatch, *, slots=2, capacity=8):
+    """Replay real scoring kernels against commanded positions on CPU."""
+
+    evaluator = NewtonPopulationEvaluator.__new__(NewtonPopulationEvaluator)
+    evaluator.num_envs = 1
+    evaluator.trajectory_slots = slots
+    evaluator.world_count = slots
+    evaluator.joint_names = ["hip"]
+    evaluator.buffer_steps = 1
+    evaluator.delay_steps = np.asarray([1], dtype=np.int64)
+    evaluator.physics_dt = 1.0
+    evaluator.control_substeps = 1
+    evaluator._joint_q_indices = np.arange(slots).reshape(slots, 1)
+    evaluator._joint_target_indices = evaluator._joint_q_indices.copy()
+    evaluator._actuations = []
+    captures = []
+    context = SimpleNamespace(
+        model=SimpleNamespace(device="cpu"),
+        control=SimpleNamespace(
+            joint_target_q=wp.zeros(slots, dtype=wp.float32, device="cpu")
+        ),
+        state=SimpleNamespace(joint_q=wp.zeros(slots, dtype=wp.float32, device="cpu")),
+        set_after_interval=lambda callback: setattr(
+            context, "after_interval", callback
+        ),
+        capture_step_graph=lambda **kwargs: captures.append(kwargs),
+    )
+    evaluator._simulation_context = cast(Any, context)
+    evaluator._initialize_device_buffers()
+    evaluator._allocate_trajectory_buffers(capacity)
+
+    def reset(initial):
+        evaluator._step.zero_()
+        evaluator._launch_write_targets()
+
+    def step():
+        wp.copy(context.state.joint_q, context.control.joint_target_q)
+        context.after_interval(context.state)
+
+    monkeypatch.setattr(evaluator, "_reset", reset)
+    monkeypatch.setattr(evaluator, "_step_control_interval", step)
+    monkeypatch.setattr(evaluator, "_apply_population", lambda population: None)
+    return evaluator, captures
+
+
+def _cache_trajectory(name, count, value):
+    return Trajectory(
+        experiment=name,
+        joint_names=["hip"],
+        commanded_position=np.full((count + 1, 1), value),
+        measured_position=np.zeros((count + 1, 1)),
+    )
+
+
+def test_replay_host_cache_retains_only_used_slot_prefixes(monkeypatch):
+    evaluator, _ = _cache_evaluator(monkeypatch, capacity=100)
+    episodes = [
+        _cache_trajectory("short", 3, 2.0),
+        _cache_trajectory("long", 6, 3.0),
+        _cache_trajectory("partial", 2, 4.0),
+    ]
+
+    scores = evaluator.evaluate([{}], episodes)
+
+    np.testing.assert_allclose(scores, [69.0 / 8.0])
+    batches = list(evaluator._batch_cache.values())
+    # No host storage is sized from the device's 100-step capacity, or from
+    # another slot's longer trajectory.
+    assert [array.shape for array in batches[0].commands] == [(3, 1), (6, 1)]
+    assert [array.shape for array in batches[0].measured] == [(3, 1), (6, 1)]
+    assert [array.shape for array in batches[1].commands] == [(2, 1), (2, 1)]
+    assert sum(array.nbytes for array in batches[0].commands) == 36
+    assert sum(array.nbytes for array in batches[0].measured) == 72
+
+
+def test_replay_uploads_only_used_prefixes_without_changing_buffers(monkeypatch):
+    evaluator, captures = _cache_evaluator(monkeypatch, capacity=100)
+    episodes = [
+        _cache_trajectory("short", 3, 2.0),
+        _cache_trajectory("long", 6, 3.0),
+        _cache_trajectory("partial", 2, 4.0),
+    ]
+    commands, measured = evaluator._commands, evaluator._measured
+    commands.fill_(float("nan"))
+    measured.fill_(float("nan"))
+    original_assign = wp.array.assign
+    upload_sizes = []
+
+    def assign(array, values):
+        if array.dtype in (wp.float32, wp.float64) and array.ndim >= 2:
+            upload_sizes.append(np.asarray(values).size)
+        return original_assign(array, values)
+
+    monkeypatch.setattr(wp.array, "assign", assign)
+    for _ in range(2):
+        np.testing.assert_allclose(evaluator.evaluate([{}], episodes), [69.0 / 8.0])
+
+    assert upload_sizes == [3, 3, 6, 6, 2, 2, 2, 2] * 2
+    assert evaluator._commands is commands
+    assert evaluator._measured is measured
+    assert captures == []
+    assert np.isnan(commands.numpy()[:, 6:]).all()
+    assert np.isnan(measured.numpy()[:, 6:]).all()
+
+
+@pytest.mark.parametrize("failed_array", ["_measured", "_last_step", "_score_end"])
+def test_interrupted_batch_upload_restores_previous_batch_on_retry(
+    monkeypatch, failed_array
+):
+    evaluator, _ = _cache_evaluator(monkeypatch, slots=1)
+    first = _cache_trajectory("first", 3, 2.0)
+    second = _cache_trajectory("second", 5, 5.0)
+    # Keep the exact trajectory sequence and prepared batches throughout the
+    # failure, as a normal multi-batch evaluation does.
+    evaluator._cached_trajectories = (first, second)
+    evaluator._score_sums.zero_()
+    evaluator._evaluate_batch([first], [3])
+    original_assign = wp.array.assign
+    target = getattr(evaluator, failed_array)
+
+    def assign(array, values):
+        if array.ptr == target.ptr:
+            raise RuntimeError("interrupted upload")
+        return original_assign(array, values)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(wp.array, "assign", assign)
+        with pytest.raises(RuntimeError, match="interrupted upload"):
+            evaluator._evaluate_batch([second], [5])
+
+    evaluator._score_sums.zero_()
+    evaluator._evaluate_batch([first], [3])
+    np.testing.assert_allclose(evaluator._score_sums.numpy(), [8.0])
+    np.testing.assert_allclose(evaluator._commands.numpy()[0, :3], [[2.0]] * 3)
+
+
+def test_failed_buffer_growth_keeps_previous_pair_and_retries(monkeypatch):
+    evaluator, captures = _cache_evaluator(monkeypatch, slots=1, capacity=3)
+    short = _cache_trajectory("short", 3, 2.0)
+    longer = _cache_trajectory("longer", 7, 3.0)
+    np.testing.assert_allclose(evaluator.evaluate([{}], [short]), [4.0])
+    commands, measured = evaluator._commands, evaluator._measured
+    context = cast(Any, evaluator._simulation_context)
+    hook = context.after_interval
+    original_zeros = wp.zeros
+
+    def zeros(shape, *, dtype, device):
+        if dtype == wp.float64:
+            raise MemoryError("measurement allocation")
+        return original_zeros(shape, dtype=dtype, device=device)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(wp, "zeros", zeros)
+        with pytest.raises(MemoryError, match="measurement allocation"):
+            evaluator.evaluate([{}], [longer])
+
+    assert evaluator._commands is commands
+    assert evaluator._measured is measured
+    assert context.after_interval == hook
+    assert captures == []
+    np.testing.assert_allclose(evaluator.evaluate([{}], [short]), [4.0])
+    np.testing.assert_allclose(evaluator.evaluate([{}], [longer]), [9.0])
+    assert evaluator._commands.shape == evaluator._measured.shape == (1, 7, 1)
+    assert len(captures) == 1

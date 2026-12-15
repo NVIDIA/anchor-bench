@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from copy import copy
 from typing import ClassVar, cast
 
 import newton
@@ -78,24 +79,37 @@ class NativePD(NewtonActuation):
 
 @wp.kernel
 # Warp's array subscription is its public kernel annotation syntax.
+def _update_response_armature(
+    armature: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
+    damping: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
+    dt: float,
+    effective_armature: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
+):
+    index = wp.tid()
+    effective_armature[index] = armature[index] + dt * damping[index]
+
+
+@wp.kernel
 def _sum_bias(
     gravity: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
     coriolis: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
+    damping: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
+    velocity: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
     bias: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
 ):
     index = wp.tid()
-    bias[index] = gravity[index] + coriolis[index]
+    bias[index] = gravity[index] + coriolis[index] + damping[index] * velocity[index]
 
 
 class ExternalImplicitPD(NewtonActuation):
     """Newton's implicit PD actuator with effort clamping and bias feedback.
 
     The PD law is solved against the coupled joint-space response, with the
-    passive gravity and Coriolis bias at the current state, before every
-    physics substep. The response includes inertia and armature, but excludes
-    joint damping, friction, and limit effects from the actuator's prediction.
-    Those effects remain active in the physics solver. Velocity limits are not
-    applied.
+    gravity, Coriolis and viscous damping bias at the current state, before
+    every physics substep. The response includes inertia, armature and the
+    implicit linear joint damping term. Friction, limits and other native
+    drive forces remain active in physics but are absent from the prediction.
+    Velocity limits are not applied.
     """
 
     def __init__(
@@ -122,7 +136,14 @@ class ExternalImplicitPD(NewtonActuation):
                 device=device,
             )
         )
-        response = JointSpaceResponse(model)
+        # For linear passive damping D, the predicted velocity increment is
+        # h*(M+h*D)^-1*(tau-b-D*v). A shallow model copy lets Newton assemble
+        # that response through its armature term without modifying the model
+        # used by the physics solver. All other model arrays remain shared.
+        assert model.joint_armature is not None
+        predictor = copy(model)
+        predictor.joint_armature = wp.empty_like(model.joint_armature)
+        response = JointSpaceResponse(predictor)
         actuator = Actuator(
             indices=wp.array(dof_indices.ravel(), dtype=wp.uint32, device=device),
             drive=drive,
@@ -174,6 +195,13 @@ class ExternalImplicitPD(NewtonActuation):
     def before_substep(
         self, state: newton.State, control: newton.Control | None, dt: float
     ) -> None:
+        wp.launch(
+            _update_response_armature,
+            dim=self._model.joint_dof_count,
+            inputs=[self._model.joint_armature, self._model.joint_damping, dt],
+            outputs=[self._response.model.joint_armature],
+            device=self._model.device,
+        )
         self._response.refresh(state)
         # refresh already updates this private FK state without changing the
         # solver-owned poses. Reuse it and the persistent RNEA buffers.
@@ -187,7 +215,13 @@ class ExternalImplicitPD(NewtonActuation):
         wp.launch(
             _sum_bias,
             dim=self._model.joint_dof_count,
-            inputs=[self._gravity, self._coriolis, self._bias],
+            inputs=[
+                self._gravity,
+                self._coriolis,
+                self._model.joint_damping,
+                state.joint_qd,
+                self._bias,
+            ],
             device=self._model.device,
         )
         # The stepper always provides a control with joint efforts.

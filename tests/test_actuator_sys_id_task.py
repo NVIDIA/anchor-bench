@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -10,6 +13,7 @@ import pandas as pd
 import pytest
 import yaml
 
+import anchor_bench.data.loader as loader_module
 from anchor_bench.core.simulation.newton_solvers import get_solver_adapter
 from anchor_bench.errors import DatasetAlignmentError
 from anchor_bench.mlops import MLOpsRun, bind_active_run
@@ -292,7 +296,9 @@ def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
         written.update(values)
 
     monkeypatch.setattr(
-        task_module, "load_trajectories", lambda *args, **kwargs: [trajectory]
+        task_module,
+        "open_trajectories",
+        lambda *args, **kwargs: nullcontext([trajectory]),
     )
     monkeypatch.setattr(task_module, "create_optimizer", lambda *args: FakeOptimizer())
     requested_context = {}
@@ -414,6 +420,107 @@ def test_solver_errors_fail_before_dataset_loading(
     monkeypatch.setattr(
         task_module, "create_simulation_context", lambda *a, **k: Context()
     )
-    monkeypatch.setattr(task_module, "load_trajectories", unexpected_dataset_load)
+    monkeypatch.setattr(task_module, "open_trajectories", unexpected_dataset_load)
     with pytest.raises(ValueError, match=message):
         ActuatorSysIdTask(config).run(tmp_path)
+
+
+@pytest.mark.parametrize("runtime_fails", [False, True])
+@pytest.mark.parametrize("upload", [False, True])
+def test_dataset_publication_waits_for_runtime_initialization(
+    tmp_path, monkeypatch, runtime_fails, upload
+):
+    raw = pd.DataFrame(
+        {
+            "time_ns": [0, 5_000_000, 0, 5_000_000],
+            "experiment": ["wave"] * 4,
+            "field": ["hip/command_q"] * 2 + ["hip/actual_q"] * 2,
+            "value": [0.0, 1.0, 0.1, 0.8],
+        }
+    )
+    config = _config(
+        tmp_path,
+        dataset={
+            "type": "parquet",
+            "source": "https://huggingface.co/datasets/example/resolve/main/raw.parquet",
+            "resampling": {"type": "uniform", "dt": 0.005},
+        },
+        mlops={"upload_dataset": upload},
+    )
+    events = []
+    downloads = []
+    published = []
+    mlops_run = Mock(spec=MLOpsRun)
+
+    def download(source, output_folder, **kwargs):
+        events.append("download")
+        path = Path(output_folder) / "raw.parquet"
+        raw.to_parquet(path, index=False)
+        downloads.append(path)
+        return path
+
+    def log_dataset(dataset, **kwargs):
+        events.append("lineage")
+        pd.testing.assert_frame_equal(dataset, raw)
+        assert kwargs["source"] == config.dataset.source
+        assert kwargs["name"] == "system-identification-dataset"
+        assert kwargs["context"] == "system-identification"
+        assert kwargs["upload"] is upload
+        assert kwargs["path"].exists()
+        published.append(kwargs)
+        MLOpsRun.log_dataset(mlops_run, dataset, **kwargs)
+
+    def log_artifact(path, *, collection, artifact_type):
+        if artifact_type == "dataset":
+            events.append("dataset-artifact")
+            assert Path(path).read_bytes()
+        else:
+            events.append("output-artifact")
+
+    class Evaluator(PopulationEvaluator):
+        def evaluate(self, population, trajectories):
+            raise AssertionError("converged optimizer must not evaluate")
+
+    class Context:
+        def create_sysid_evaluator(
+            self, task_config, parameter_space, *, trajectory_count
+        ):
+            assert trajectory_count == 1
+            events.append("initialize")
+            if runtime_fails:
+                raise RuntimeError("runtime initialization failed")
+            return Evaluator()
+
+    mlops_run.log_dataset.side_effect = log_dataset
+    mlops_run.log_artifact.side_effect = log_artifact
+    monkeypatch.setattr(loader_module, "download_from_huggingface", download)
+    monkeypatch.setattr(
+        task_module, "create_simulation_context", lambda *args, **kwargs: Context()
+    )
+    monkeypatch.setattr(
+        task_module,
+        "create_optimizer",
+        lambda *args: SimpleNamespace(
+            converged=True, best_candidate=np.zeros(5), best_score=0.5
+        ),
+    )
+    monkeypatch.setattr(
+        task_module, "write_artifacts", lambda *args, **kwargs: events.append("outputs")
+    )
+    with bind_active_run(mlops_run):
+        if runtime_fails:
+            with pytest.raises(RuntimeError, match="runtime initialization failed"):
+                ActuatorSysIdTask(config).run(tmp_path)
+        else:
+            ActuatorSysIdTask(config).run(tmp_path)
+
+    expected = ["download", "initialize"]
+    if not runtime_fails:
+        expected += ["lineage"]
+        if upload:
+            expected += ["dataset-artifact"]
+        expected += ["outputs", "output-artifact"]
+    assert events == expected
+    assert len(published) == (0 if runtime_fails else 1)
+    assert len(downloads) == 1
+    assert not downloads[0].exists()

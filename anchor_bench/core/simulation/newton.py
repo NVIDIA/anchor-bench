@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
     from anchor_bench.tasks.actuator_sys_id.objective import PopulationEvaluator
     from anchor_bench.tasks.actuator_sys_id.parameter_space import ParameterSpace
+    from anchor_bench.tasks.actuator_sys_id.simulation import NewtonPopulationEvaluator
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
     _contacts: newton.Contacts | None
     _solver: newton.solvers.SolverBase
     _step_executor: NewtonStepExecutor
-    _sysid_evaluator: PopulationEvaluator | None = None
+    _sysid_evaluator: NewtonPopulationEvaluator | None = None
 
     def __init__(
         self,
@@ -238,6 +239,11 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
     def set_after_interval(self, callback: AfterInterval | None) -> None:
         """Run a callback after each simulation interval, eager or captured."""
 
+        evaluator = self._sysid_evaluator
+        if evaluator is not None and callback != evaluator._after_interval:
+            raise RuntimeError(
+                "after-interval callback is owned by the system identification evaluator"
+            )
         self._ensure_initialized()
         self._step_executor.set_after_interval(callback)
 

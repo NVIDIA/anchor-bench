@@ -3,7 +3,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, ClassVar, Tuple
+from typing import Any, ClassVar, Tuple, cast
 
 import pytest
 from pydantic import JsonValue
@@ -525,3 +525,23 @@ def test_rejects_different_import_configuration(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="different base mode"):
         NewtonSimulationContext(str(source), fixed_base=False)
+
+
+@pytest.mark.parametrize("replacement", [None, lambda state: None])
+def test_evaluator_owned_interval_hook_rejects_replacement(
+    fake_newton_usd, replacement
+):
+    context = NewtonSimulationContext(str(fake_newton_usd))
+    context.initialize()
+    scored = []
+    owner = SimpleNamespace(_after_interval=lambda state: scored.append(state))
+    context.set_after_interval(owner._after_interval)
+    context._sysid_evaluator = cast(Any, owner)
+    # The owner can reinstall its hook after allocating replacement buffers.
+    context.set_after_interval(owner._after_interval)
+
+    with pytest.raises(RuntimeError, match="after.interval.*owned"):
+        context.set_after_interval(replacement)
+
+    context.step(dt=0.01)
+    assert scored == [context.state]
