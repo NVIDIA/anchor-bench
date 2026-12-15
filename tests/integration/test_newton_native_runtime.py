@@ -998,3 +998,49 @@ def test_string_determinism_reaches_native_solver_as_enum(scalar_asset: Path) ->
         repeated = evaluator.evaluate([_candidate(), _candidate()], [episode]).copy()
     np.testing.assert_allclose(first, 0.0, atol=1.0e-12)
     np.testing.assert_allclose(repeated, first, atol=1.0e-12)
+
+
+@pytest.mark.parametrize(("solver_type", "implementation"), RUNTIMES)
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda:0",
+            marks=pytest.mark.skipif(
+                not wp.is_cuda_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_direct_context_steps_preserve_targets_outside_replay(
+    scalar_asset, solver_type, implementation, device
+):
+    config = _config(
+        scalar_asset, solver_type=solver_type, implementation=implementation
+    )
+    with wp.ScopedDevice(device):
+        evaluator = _evaluator(config)
+        context = evaluator._simulation_context
+        targets = context.control.joint_target_q
+        assert targets is not None
+        if device.startswith("cuda"):
+            assert context._step_executor._graph is not None
+        targets.fill_(0.75)
+        context.step(dt=evaluator.control_dt, substeps=evaluator.control_substeps)
+        np.testing.assert_allclose(targets.numpy(), [0.75, 0.75])
+        np.testing.assert_array_equal(evaluator._step.numpy(), [0])
+        np.testing.assert_array_equal(evaluator._score_sums.numpy(), [0.0, 0.0])
+
+        population = [_candidate(), _candidate(stiffness=80.0)]
+        episodes = [_trajectory(0.6, 0.23)]
+        scores = evaluator.evaluate(population, episodes).copy()
+        counter = evaluator._step.numpy().copy()
+        sums = evaluator._score_sums.numpy().copy()
+        targets.fill_(0.25)
+        context.step(dt=evaluator.control_dt, substeps=evaluator.control_substeps)
+        np.testing.assert_allclose(targets.numpy(), [0.25, 0.25])
+        np.testing.assert_array_equal(evaluator._step.numpy(), counter)
+        np.testing.assert_array_equal(evaluator._score_sums.numpy(), sums)
+        repeated = evaluator.evaluate(population, episodes)
+        np.testing.assert_allclose(repeated, scores, rtol=1.0e-12, atol=0.0)

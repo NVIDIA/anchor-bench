@@ -72,7 +72,12 @@ class NewtonStepExecutor:
         self._graph_key = None
 
     def set_after_interval(self, callback: AfterInterval | None) -> None:
-        """Run ``callback(state)`` after every interval on the canonical state.
+        """Register ``callback(state)`` after an interval on the canonical state.
+
+        Python callbacks run eagerly or during graph capture. Graph replay runs
+        their captured device operations without calling Python again. For a
+        Python notification after every step, use eager stepping or notify
+        separately outside the graph.
 
         Any captured graph is dropped so the next capture includes the callback.
         """

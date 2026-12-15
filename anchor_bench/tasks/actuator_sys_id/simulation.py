@@ -37,6 +37,7 @@ def _write_targets(
     commands: wp.array3d(dtype=wp.float32),  # pyright: ignore[reportInvalidTypeForm]
     last_step: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
     step: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
+    active: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
     population_size: int,
     joint_target_indices: wp.array2d(  # pyright: ignore[reportInvalidTypeForm]
         dtype=wp.int32
@@ -45,6 +46,8 @@ def _write_targets(
 ) -> None:
     """Write each world's current delayed command, holding a slot's last one."""
 
+    if active[0] == 0:
+        return
     world = wp.tid()
     slot = world // population_size  # pyright: ignore[reportOperatorIssue]
     sample = wp.min(step[0], last_step[slot])
@@ -65,6 +68,7 @@ def _accumulate_position_error(
     ),
     score_end: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
     step: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
+    active: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
     buffer_steps: int,
     population_size: int,
     score_sums: wp.array(  # pyright: ignore[reportInvalidTypeForm]
@@ -76,7 +80,7 @@ def _accumulate_position_error(
     world = wp.tid()
     slot = world // population_size  # pyright: ignore[reportOperatorIssue]
     sample = step[0]
-    if sample < buffer_steps or sample >= score_end[slot]:
+    if active[0] == 0 or sample < buffer_steps or sample >= score_end[slot]:
         return
     error_sum = wp.float64(0.0)
     for joint in range(joint_q_indices.shape[1]):
@@ -91,8 +95,10 @@ def _accumulate_position_error(
 @wp.kernel
 def _advance_step(
     step: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
+    active: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
 ) -> None:
-    step[0] = step[0] + 1
+    if active[0] != 0:
+        step[0] = step[0] + 1
 
 
 @dataclass(frozen=True)
@@ -177,8 +183,13 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             dtype=np.int64,
         )
         self._initialize_simulation(simulation_context)
-        self._initialize_device_buffers()
-        self._capture_step_graph()
+        previous_hook = simulation_context.after_interval
+        try:
+            self._initialize_device_buffers()
+            self._capture_step_graph()
+        except BaseException:
+            simulation_context.set_after_interval(previous_hook)
+            raise
         simulation_context._sysid_evaluator = self
 
     def _initialize_simulation(self, context: NewtonSimulationContext) -> None:
@@ -300,6 +311,7 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         self._joint_target_q = joint_target_q
         self._score_sums = wp.zeros(self.world_count, dtype=wp.float64, device=device)
         self._step = wp.zeros(1, dtype=wp.int32, device=device)
+        self._active = wp.zeros(1, dtype=wp.int32, device=device)
         self._last_step = wp.zeros(self.trajectory_slots, dtype=wp.int32, device=device)
         self._score_end = wp.zeros_like(self._last_step)
         self._cached_trajectories: tuple[Trajectory, ...] = ()
@@ -324,6 +336,7 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         # The interval hook binds these arrays, so re-registering it drops any
         # graph captured against the previous allocation.
         self._simulation_context.set_after_interval(self._after_interval)
+        self._step_graph_pending = True
 
     def _capture_step_graph(self) -> None:
         if all(actuation.is_graphable() for actuation in self._actuations):
@@ -331,6 +344,7 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
                 dt=self.physics_dt * self.control_substeps,
                 substeps=self.control_substeps,
             )
+        self._step_graph_pending = False
 
     def _builder_configuration_key(self, initial: Candidate) -> tuple[object, ...]:
         joint_configuration = tuple(
@@ -451,6 +465,7 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             self._uploaded_batch = None
         if max(steps) > self._commands.shape[1]:
             self._allocate_trajectory_buffers(max(steps))
+        if self._step_graph_pending:
             self._capture_step_graph()
         self._apply_population(population)
         self._score_sums.zero_()
@@ -557,9 +572,13 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             self._last_step.assign(prepared.last_step)
             self._score_end.assign(prepared.score_end)
             self._uploaded_batch = prepared
-        self._reset(prepared.initial)
-        for _ in range(max(steps)):
-            self._step_control_interval()
+        try:
+            self._active.fill_(1)
+            self._reset(prepared.initial)
+            for _ in range(max(steps)):
+                self._step_control_interval()
+        finally:
+            self._active.zero_()
 
     def _prepare_batch(
         self, batch: Sequence[Trajectory], steps: Sequence[int]
@@ -618,13 +637,19 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
                 self._measured,
                 self._score_end,
                 self._step,
+                self._active,
                 self.buffer_steps,
                 self.num_envs,
             ],
             outputs=[self._score_sums],
             device=self._device,
         )
-        wp.launch(_advance_step, dim=1, inputs=[self._step], device=self._device)
+        wp.launch(
+            _advance_step,
+            dim=1,
+            inputs=[self._step, self._active],
+            device=self._device,
+        )
         self._launch_write_targets()
 
     def _launch_write_targets(self) -> None:
@@ -635,6 +660,7 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
                 self._commands,
                 self._last_step,
                 self._step,
+                self._active,
                 self.num_envs,
                 self._joint_target_indices_device,
             ],

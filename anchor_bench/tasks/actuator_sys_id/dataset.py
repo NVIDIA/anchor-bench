@@ -32,17 +32,13 @@ def load_trajectories(
     alignment itself is unchanged by tracking.
     """
 
-    dataset = DatasetLoader.load(
-        dataset_config.source,
-        dt=float(dataset_config.resampling.dt),
+    with open_trajectories(
+        dataset_config,
+        joint_names=joint_names,
         dataset_tracker=dataset_tracker,
-        dataset_name="system-identification-dataset",
-        dataset_context="system-identification",
         upload_dataset=upload_dataset,
-        joint_name_mapping=dataset_config.joint_name_mapping,
-        feature_name_mapping=dataset_config.feature_name_mapping,
-    )
-    return _trajectories_from_dataset(dataset, joint_names)
+    ) as trajectories:
+        return trajectories
 
 
 @contextmanager

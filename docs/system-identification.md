@@ -94,16 +94,28 @@ Optional top-level settings include `num_envs`, `trajectory_batch_size`,
 [`mlops` block](mlops.md). `num_envs` is the CMA-ES population size: at least
 two, defaulting to 64.
 
-Each generation replays every trajectory for every candidate in parallel: one
-Newton world per (candidate, trajectory) pair, so the simulation holds
+Each generation replays every trajectory for every candidate, using one
+Newton world per (candidate, trajectory slot) pair. The simulation holds
 `num_envs × slots` worlds. `slots` is the number of trajectories when
 `trajectory_batch_size` is omitted; otherwise, it is the configured batch
-size capped at the number of trajectories. Trajectories of different lengths
-step together; a shorter one holds its last command and stops contributing to
-the score once it ends. `trajectory_batch_size` defaults to all trajectories in
-one rollout. Set it lower when that many worlds do not fit in GPU memory; the
-trajectories are then replayed in batches of that size, with the same
-objective.
+size capped at the number of trajectories. The default replays all trajectories
+in one rollout. A smaller batch size reduces concurrent worlds and their GPU
+memory use, while reducing parallelism. Equal-length trajectories can benefit
+from replaying together through better GPU utilization. Batching preserves the
+same objective.
+
+Each batch steps all allocated worlds until its longest trajectory ends. A
+shorter trajectory holds its last command and stops contributing to the score
+once it ends; score masks do not remove its physics work. Unused slots in a
+partial final batch also continue stepping without contributing to the score.
+For example, 31 trajectories of 100 transitions and one of 10,000 transitions
+require `32 × 10,000 = 320,000` world-intervals per candidate in the default
+batch, compared with `31 × 100 + 10,000 = 13,100` when replayed one at a time.
+For strongly uneven lengths, set `trajectory_batch_size: 1` to avoid this
+padding work, or choose a smaller batch to limit it while retaining some
+trajectory parallelism. The best size depends on trajectory lengths and GPU
+utilization as well as available memory.
+
 `buffer_time` excludes an aligned prefix of each recorded trajectory from the
 objective while still replaying its commands, allowing the simulated state to
 settle without advancing it ahead of the measurements.

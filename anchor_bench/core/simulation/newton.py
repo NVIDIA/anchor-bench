@@ -236,8 +236,21 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
         self._ensure_initialized()
         self._step_executor.set_before_substep(callback)
 
+    @property
+    def after_interval(self) -> AfterInterval | None:
+        """Return the currently registered interval callback."""
+
+        self._ensure_initialized()
+        return self._step_executor._after_interval
+
     def set_after_interval(self, callback: AfterInterval | None) -> None:
-        """Run a callback after each simulation interval, eager or captured."""
+        """Register work to run after each interval on the canonical state.
+
+        Python callbacks run eagerly or during graph capture. Graph replay runs
+        their captured device operations without calling Python again. For a
+        Python notification after every step, use eager stepping or notify
+        separately outside the graph.
+        """
 
         evaluator = self._sysid_evaluator
         if evaluator is not None and callback != evaluator._after_interval:

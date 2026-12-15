@@ -42,6 +42,21 @@ dataset:
 Only intersection-based time ranges and linear interpolation are currently
 supported.
 
+## Local sources
+
+Local recordings are immutable inputs. Keep each directly referenced file and
+all existing files selected by a local glob at the same paths with unchanged
+contents from the start of loading through dataset lineage publication and any
+requested upload. Do not edit, replace, rename, or remove those files during
+that interval; the loader reads and publishes from their original paths without
+making private snapshots.
+
+`DatasetLoader.load()` completes publication before returning. With
+`DatasetLoader.open()`, files must remain unchanged until the context exits.
+System identification keeps this context open while initializing its evaluator
+and publishes inputs after initialization succeeds, so local files must also
+remain unchanged throughout evaluator initialization.
+
 ## Hugging Face sources
 
 A structured source selects one or more paths from a dataset repository at an

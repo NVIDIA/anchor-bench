@@ -276,6 +276,7 @@ def test_newton_evaluator_uses_shared_simulation_context(
             self.solver_type = "warp_mujoco"
             self.solver_settings = {}
             self.captured_step = None
+            self.after_interval = None
             self.template = SimpleNamespace(
                 joint_target_mode=[0],
                 joint_target_ke=[0.0],
@@ -421,6 +422,7 @@ def test_newton_evaluator_weights_episode_mse_by_transition_count(monkeypatch):
     evaluator.buffer_steps = 0
     evaluator.joint_names = ["hip"]
     evaluator._commands = cast(Any, SimpleNamespace(shape=(2, 10, 1)))
+    evaluator._step_graph_pending = False
     evaluator._cached_trajectories = ()
     score_sums = FakeScoreArray()
     evaluator._score_sums = cast(Any, score_sums)
@@ -482,6 +484,7 @@ def test_position_error_kernel_scores_each_slot_inside_its_window():
     score_end = wp.array([3, 0], dtype=wp.int32, device="cpu")
     step = wp.zeros(1, dtype=wp.int32, device="cpu")
     score_sums = wp.zeros(2, dtype=wp.float64, device="cpu")
+    active = wp.ones(1, dtype=wp.int32, device="cpu")
 
     for _ in range(4):
         wp.launch(
@@ -494,13 +497,14 @@ def test_position_error_kernel_scores_each_slot_inside_its_window():
                 measured_positions,
                 score_end,
                 step,
+                active,
                 1,
                 1,
             ],
             outputs=[score_sums],
             device="cpu",
         )
-        wp.launch(_advance_step, dim=1, inputs=[step], device="cpu")
+        wp.launch(_advance_step, dim=1, inputs=[step, active], device="cpu")
 
     # Step 1: (2-1)^2 + (3-1)^2 = 5; step 2: (2-2)^2 + (3-4)^2 = 1.
     np.testing.assert_allclose(score_sums.numpy(), [6.0, 0.0])
@@ -516,13 +520,14 @@ def test_write_targets_kernel_maps_slots_and_holds_last_command():
     )
     last_step = wp.array([2, 0], dtype=wp.int32, device="cpu")
     step = wp.array([1], dtype=wp.int32, device="cpu")
+    active = wp.ones(1, dtype=wp.int32, device="cpu")
     target_indices = wp.array([[4], [3], [2], [1]], dtype=wp.int32, device="cpu")
     joint_target_q = wp.full(5, -1.0, dtype=wp.float32, device="cpu")
 
     wp.launch(
         _write_targets,
         dim=4,
-        inputs=[commands, last_step, step, 2, target_indices],
+        inputs=[commands, last_step, step, active, 2, target_indices],
         outputs=[joint_target_q],
         device="cpu",
     )
@@ -874,6 +879,8 @@ def _cache_evaluator(monkeypatch, *, slots=2, capacity=8):
     evaluator._simulation_context = cast(Any, context)
     evaluator._initialize_device_buffers()
     evaluator._allocate_trajectory_buffers(capacity)
+    evaluator._capture_step_graph()
+    captures.clear()
 
     def reset(initial):
         evaluator._step.zero_()
@@ -1008,3 +1015,105 @@ def test_failed_buffer_growth_keeps_previous_pair_and_retries(monkeypatch):
     np.testing.assert_allclose(evaluator.evaluate([{}], [longer]), [9.0])
     assert evaluator._commands.shape == evaluator._measured.shape == (1, 7, 1)
     assert len(captures) == 1
+
+
+def test_failed_recapture_retries_without_reallocating_buffers(monkeypatch):
+    evaluator, _ = _cache_evaluator(monkeypatch, slots=1, capacity=3)
+    episode = _cache_trajectory("longer", 7, 3.0)
+    context = cast(Any, evaluator._simulation_context)
+    attempts = []
+
+    def capture(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(context, "capture_step_graph", capture)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        evaluator.evaluate([{}], [episode])
+    commands, measured = evaluator._commands, evaluator._measured
+
+    np.testing.assert_allclose(evaluator.evaluate([{}], [episode]), [9.0])
+    assert len(attempts) == 2
+    assert evaluator._commands is commands
+    assert evaluator._measured is measured
+    np.testing.assert_allclose(evaluator.evaluate([{}], [episode]), [9.0])
+    assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("has_previous_hook", [False, True])
+def test_failed_constructor_capture_restores_previous_hook(
+    tmp_path, monkeypatch, has_previous_hook
+):
+    prepared, _ = _cache_evaluator(monkeypatch)
+    context = cast(Any, prepared._simulation_context)
+    notifications = []
+    previous = (
+        (lambda state: notifications.append(state)) if has_previous_hook else None
+    )
+    context.after_interval = previous
+
+    def initialize(evaluator, simulation_context):
+        evaluator._simulation_context = simulation_context
+        evaluator._joint_q_indices = prepared._joint_q_indices
+        evaluator._joint_target_indices = prepared._joint_target_indices
+        evaluator._actuations = []
+
+    def fail_capture(**kwargs):
+        raise RuntimeError("constructor capture failed")
+
+    monkeypatch.setattr(NewtonPopulationEvaluator, "_initialize_simulation", initialize)
+    monkeypatch.setattr(context, "capture_step_graph", fail_capture)
+    config = _config(tmp_path)
+    space = create_parameter_space(config)
+    with pytest.raises(RuntimeError, match="constructor capture failed"):
+        NewtonPopulationEvaluator(config, space, context)
+
+    restored_hook = context.after_interval
+    assert restored_hook is previous
+    assert getattr(context, "_sysid_evaluator", None) is None
+    if restored_hook is not None:
+        restored_hook(context.state)
+        assert notifications == [context.state]
+
+    monkeypatch.setattr(context, "capture_step_graph", lambda **kwargs: None)
+    evaluator = NewtonPopulationEvaluator(config, space, context)
+    assert context._sysid_evaluator is evaluator
+    assert context.after_interval == evaluator._after_interval
+    with pytest.raises(RuntimeError, match="only one"):
+        NewtonPopulationEvaluator(config, space, context)
+    assert context.after_interval == evaluator._after_interval
+
+
+def test_eager_only_actuation_keeps_working_after_buffer_growth(monkeypatch):
+    evaluator, captures = _cache_evaluator(monkeypatch, slots=1, capacity=3)
+    evaluator._actuations = cast(Any, [SimpleNamespace(is_graphable=lambda: False)])
+    short = _cache_trajectory("short", 3, 2.0)
+    longer = _cache_trajectory("longer", 7, 3.0)
+
+    np.testing.assert_allclose(evaluator.evaluate([{}], [short]), [4.0])
+    np.testing.assert_allclose(evaluator.evaluate([{}], [longer]), [9.0])
+    np.testing.assert_allclose(evaluator.evaluate([{}], [longer]), [9.0])
+    assert captures == []
+
+
+def test_failed_evaluate_leaves_replay_hook_inactive(monkeypatch):
+    evaluator, _ = _cache_evaluator(monkeypatch, slots=1)
+    context = cast(Any, evaluator._simulation_context)
+    step = evaluator._step_control_interval
+
+    def fail_step():
+        step()
+        raise RuntimeError("rollout failed")
+
+    monkeypatch.setattr(evaluator, "_step_control_interval", fail_step)
+    with pytest.raises(RuntimeError, match="rollout failed"):
+        evaluator.evaluate([{}], [_cache_trajectory("episode", 3, 2.0)])
+    counter = evaluator._step.numpy().copy()
+    sums = evaluator._score_sums.numpy().copy()
+    evaluator._joint_target_q.fill_(17.0)
+    context.after_interval(context.state)
+
+    np.testing.assert_array_equal(evaluator._joint_target_q.numpy(), [17.0])
+    np.testing.assert_array_equal(evaluator._step.numpy(), counter)
+    np.testing.assert_array_equal(evaluator._score_sums.numpy(), sums)

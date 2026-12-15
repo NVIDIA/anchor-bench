@@ -103,7 +103,7 @@ def test_load_trajectories_aligns_commanded_and_measured_data(
         index=index,
     )
 
-    def fake_load(
+    def fake_open(
         path,
         *,
         dt,
@@ -122,11 +122,11 @@ def test_load_trajectories_aligns_commanded_and_measured_data(
         assert upload_dataset is False
         assert joint_name_mapping == {}
         assert feature_name_mapping == {}
-        return dataset
+        return nullcontext(dataset)
 
     monkeypatch.setattr(
-        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.load",
-        fake_load,
+        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.open",
+        fake_open,
     )
 
     trajectories = load_trajectories(
@@ -239,12 +239,59 @@ def test_load_trajectories_rejects_an_episode_without_a_transition(
         ),
     )
     monkeypatch.setattr(
-        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.load",
-        lambda *args, **kwargs: dataset,
+        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.open",
+        lambda *args, **kwargs: nullcontext(dataset),
     )
 
     with pytest.raises(DatasetAlignmentError, match="at least two aligned samples"):
         load_trajectories(_config(tmp_path).dataset, joint_names=["hip"])
+
+
+@pytest.mark.parametrize("valid", [False, True], ids=["invalid", "valid"])
+def test_eager_trajectory_loading_publishes_only_after_successful_parsing(
+    tmp_path, valid
+):
+    source = tmp_path / "recording.parquet"
+    pd.DataFrame(
+        {
+            "time_ns": [0, 5_000_000, 0, 5_000_000],
+            "experiment": ["wave"] * 4,
+            "field": ["hip/command_q"] * 2
+            + ["hip/actual_q" if valid else "hip/actual_dq"] * 2,
+            "value": [0.0, 1.0, 0.1, 0.8],
+        }
+    ).to_parquet(source, index=False)
+    config = _config(tmp_path)
+    config.dataset.source = str(source)
+    tracker = Mock(spec=MLOpsRun)
+    tracker.log_dataset.side_effect = lambda dataset, **kwargs: MLOpsRun.log_dataset(
+        tracker, dataset, **kwargs
+    )
+
+    if valid:
+        trajectories = load_trajectories(
+            config.dataset,
+            joint_names=["hip"],
+            dataset_tracker=tracker,
+            upload_dataset=True,
+        )
+        np.testing.assert_allclose(trajectories[0].measured_position, [[0.1], [0.8]])
+        tracker.log_params.assert_any_call(
+            {"datasets/system-identification-dataset/uploaded": True}
+        )
+        tracker.log_artifact.assert_called_once_with(
+            source, collection="system-identification-dataset", artifact_type="dataset"
+        )
+    else:
+        with pytest.raises(DatasetAlignmentError, match="missing fields: hip/actual_q"):
+            load_trajectories(
+                config.dataset,
+                joint_names=["hip"],
+                dataset_tracker=tracker,
+                upload_dataset=True,
+            )
+        tracker.log_params.assert_not_called()
+        tracker.log_artifact.assert_not_called()
 
 
 def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
