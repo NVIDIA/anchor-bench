@@ -363,6 +363,65 @@ def test_external_pd_matches_linear_implicit_damped_physics(
     )
 
 
+@pytest.fixture
+def friction_slider():
+    model = _sliding_model([10.0])
+    assert model.joint_friction is not None
+    model.joint_friction.fill_(2.0)
+    indices = np.asarray([[0]])
+    actuation = ExternalImplicitPD(
+        model,
+        joint_names=["slide"],
+        q_indices=indices,
+        dof_indices=indices,
+        target_indices=indices,
+        effort_limits=[1000.0],
+    )
+    return model, actuation
+
+
+@pytest.mark.parametrize("velocity", [-2.0, 2.0])
+def test_external_pd_recovers_sliding_friction_at_the_physical_next_state(
+    friction_slider, velocity
+):
+    model, actuation = friction_slider
+    actuation.apply_population([{"slide": {"stiffness": 100.0, "damping": 4.0}}])
+    state, next_state, control = model.state(), model.state(), model.control()
+    assert state.joint_q is not None and state.joint_qd is not None
+    assert control.joint_f is not None and control.joint_target_q is not None
+    state.joint_qd.fill_(velocity)
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    control.joint_target_q.fill_(0.2)
+    solver = newton.solvers.SolverMuJoCo(
+        model, integrator="implicitfast", disable_contacts=True
+    )
+    dt = 0.01
+    actuation.before_substep(state, control, dt)
+    solver.step(state, next_state, control, None, dt)
+    assert next_state.joint_qd is not None and next_state.joint_q is not None
+    speed = float(next_state.joint_qd.numpy()[0])
+    assert velocity * speed > 0
+    # Infer friction from unit-mass momentum and the end-of-step PD law.
+    effort = 100.0 * (0.2 - float(next_state.joint_q.numpy()[0])) - 4.0 * speed
+    friction = effort - 10.0 * speed - (speed - velocity) / dt
+    assert friction == pytest.approx(np.copysign(2.0, velocity), abs=5e-5)
+    np.testing.assert_allclose(control.joint_f.numpy(), [effort], atol=1e-5)
+
+
+def test_external_pd_friction_cannot_reverse_an_isolated_sliding_joint(friction_slider):
+    model, actuation = friction_slider
+    actuation.apply_population([{"slide": {"stiffness": 0.0, "damping": 4.0}}])
+    state, control = model.state(), model.control()
+    assert state.joint_qd is not None and control.joint_f is not None
+    for velocity in (0.01, 0.0, -0.01):
+        state.joint_qd.fill_(velocity)
+        control.joint_f.zero_()
+        actuation.before_substep(state, control, 0.01)
+        # The available friction impulse exceeds the initial momentum.
+        # The predicted stop requires no additional derivative effort.
+        np.testing.assert_allclose(control.joint_f.numpy(), [0.0], atol=1e-6)
+
+
 def test_external_pd_refreshes_each_world_passive_parameters_without_mutating_physics():
     model = _sliding_model([0.0], worlds=2)
     indices = np.asarray([[0], [1]])
@@ -385,7 +444,7 @@ def test_external_pd_refreshes_each_world_passive_parameters_without_mutating_ph
     assert control.joint_target_q is not None and control.joint_f is not None
     q, velocity, target = (
         np.asarray([0.1, -0.2]),
-        np.asarray([2.0, -1.0]),
+        np.asarray([2.0, -2.0]),
         np.asarray([0.7, 0.3]),
     )
     kp, kd = np.asarray([100.0, 70.0]), np.asarray([4.0, 3.0])
@@ -395,16 +454,19 @@ def test_external_pd_refreshes_each_world_passive_parameters_without_mutating_ph
     physical_armature = model.joint_armature
     physical_damping = model.joint_damping
     assert physical_armature is not None and physical_damping is not None
-    for dt, armature, damping in (
-        (0.05, [0.2, 0.4], [20.0, 5.0]),
-        (0.02, [0.6, 0.0], [4.0, 30.0]),
-        (0.05, [0.2, 0.4], [20.0, 5.0]),
+    assert model.joint_friction is not None
+    for dt, armature, damping, friction in (
+        (0.05, [0.2, 0.4], [20.0, 5.0], [1.0, 2.0]),
+        (0.02, [0.6, 0.0], [4.0, 30.0], [0.0, 120.0]),
+        (0.05, [0.2, 0.4], [20.0, 5.0], [1.0, 2.0]),
     ):
         physical_armature.assign(armature)
         physical_damping.assign(damping)
+        model.joint_friction.assign(friction)
         control.joint_f.zero_()
         mass = 1.0 + np.asarray(armature)
-        expected_velocity = (mass * velocity + dt * kp * (target - q)) / (
+        drag = np.minimum(friction, mass * np.abs(velocity) / dt) * np.sign(velocity)
+        expected_velocity = (mass * velocity + dt * (kp * (target - q) - drag)) / (
             mass + dt * (np.asarray(damping) + kd) + dt**2 * kp
         )
         expected_effort = (
@@ -416,10 +478,14 @@ def test_external_pd_refreshes_each_world_passive_parameters_without_mutating_ph
         assert model.joint_damping is physical_damping
         np.testing.assert_allclose(physical_armature.numpy(), armature)
         np.testing.assert_allclose(physical_damping.numpy(), damping)
+        np.testing.assert_allclose(model.joint_friction.numpy(), friction)
 
 
-def test_external_pd_includes_damping_on_uncontrolled_coupled_dofs():
+@pytest.mark.parametrize("friction", [0.0, 2.0])
+def test_external_pd_includes_passive_forces_on_uncontrolled_coupled_dofs(friction):
     model = _sliding_model([20.0, 10.0])
+    assert model.joint_friction is not None
+    model.joint_friction.assign([friction, 0.0])
     indices = np.asarray([[1]])
     actuation = ExternalImplicitPD(
         model,
@@ -440,7 +506,7 @@ def test_external_pd_includes_damping_on_uncontrolled_coupled_dofs():
     mass = np.asarray([[2.0, 1.0], [1.0, 1.0]])
     expected_velocity = np.linalg.solve(
         mass + dt * np.diag([20.0, 10.0 + 3.0 + dt * 70.0]),
-        mass @ np.asarray([2.0, -1.0]) + dt * np.asarray([0.0, 70.0 * 0.5]),
+        mass @ np.asarray([2.0, -1.0]) + dt * np.asarray([-friction, 70.0 * 0.5]),
     )
     expected_effort = (
         70.0 * (0.5 - dt * expected_velocity[1]) - 3.0 * expected_velocity[1]

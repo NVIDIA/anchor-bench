@@ -95,19 +95,35 @@ def _sum_bias(
     coriolis: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
     damping: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
     velocity: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
+    friction: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
+    articulation: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
+    local_dof: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
+    response: wp.array(dtype=float, ndim=3),  # pyright: ignore[reportInvalidTypeForm]
+    dt: float,
     bias: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
 ):
     index = wp.tid()
-    bias[index] = gravity[index] + coriolis[index] + damping[index] * velocity[index]
+    speed = velocity[index]
+    drag = damping[index] * speed
+    # Standalone joints have no response block (articulation = -1).
+    if friction[index] > 0.0 and articulation[index] >= 0:
+        # Freeze sliding direction for this substep. Cap the impulse at a
+        # stop on this axis, accounting for the damping already in drag.
+        axis = local_dof[index]
+        mobility = response[articulation[index], axis, axis]
+        if mobility > 0.0:
+            stop = wp.max(0.0, 1.0 / (dt * mobility) - damping[index]) * speed
+            drag += wp.clamp(stop, -friction[index], friction[index])
+    bias[index] = gravity[index] + coriolis[index] + drag
 
 
 class ExternalImplicitPD(NewtonActuation):
     """Newton's implicit PD actuator with effort clamping and bias feedback.
 
     The PD law is solved against the coupled joint-space response, with the
-    gravity, Coriolis and viscous damping bias at the current state, before
+    gravity, Coriolis, damping and sliding friction at the current state, before
     every physics substep. The response includes inertia, armature and the
-    implicit linear joint damping term. Friction, limits and other native
+    implicit linear joint damping term. Stiction, limits and other native
     drive forces remain active in physics but are absent from the prediction.
     Velocity limits are not applied.
     """
@@ -220,6 +236,11 @@ class ExternalImplicitPD(NewtonActuation):
                 self._coriolis,
                 self._model.joint_damping,
                 state.joint_qd,
+                self._model.joint_friction,
+                self._response._dof_articulation,
+                self._response._dof_local_index,
+                self._response.inverse_blocks,
+                dt,
                 self._bias,
             ],
             device=self._model.device,

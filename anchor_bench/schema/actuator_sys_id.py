@@ -72,9 +72,9 @@ class PdControllerConfig(StrictBaseModel):
             warnings.warn(
                 "external_implicit: clamps.velocity_limit is not applied; "
                 "USD export uses an unlimited velocity. Actuator prediction "
-                "includes implicit linear joint damping but excludes friction, constraint "
-                "effects and other native drive forces, so fitted "
-                "parameters may compensate for this approximation.",
+                "approximates sliding friction and omits stiction, joint limits "
+                "and other constraint and native drive forces. These approximations "
+                "can bias fitted parameters.",
                 UserWarning,
                 stacklevel=2,
             )
