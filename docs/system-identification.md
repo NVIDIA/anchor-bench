@@ -131,40 +131,25 @@ converted to Warp's determinism enum; `null` uses Warp's current default.
 - `native` (default): the solver's joint position drive. Clamp support depends
   on the selected solver.
 - `external_implicit`: Newton's implicit external PD actuator. The PD law is
-  solved against the coupled joint-space response with gravity, Coriolis,
-  viscous damping and estimated sliding friction. Effort is clamped to
+  solved using Newton's `JointSpaceResponse` with gravity and Coriolis
+  bias feedback at the current state. Effort is clamped to
   `clamps.effort_limit`. `clamps.velocity_limit` is not applied and configuration
   validation warns about this. USD export authors an infinite
   `newton:velocityLimit` for these joints, overriding any source-asset limit.
   Fitted gains are exported to the same USD drive attributes; consumers that
   use a native drive may behave slightly differently.
 
-The actuator predicts the next joint velocity as
-`v_next = v + h * A * (effort - b - D*v - f)`, where `h` is the substep
-duration, `A = (M + h*D)^-1`, `M` includes physical armature, `D` is viscous
-damping, `b` is gravity and Coriolis bias, and `f` is estimated dry friction.
-Newton builds this response with a separate predictor armature
-`armature + h*D`. Each substep reads the current candidate parameters on
-all coupled DOFs. Only the physics solver applies the physical joint forces.
+Anchor Bench calls `JointSpaceResponse.refresh` on the physical Newton model
+before each substep. The pinned Newton response includes inertia and armature.
+The solver applies passive joint damping, dry friction and joint limits during
+simulation. The actuator prediction omits these effects and any native drive
+forces on other joints, which can bias fitted parameters. Both controller
+paths reset target velocity to zero so source-USD target velocities do not
+change the fitted PD law.
 
-During sliding, the predictor uses `dry_friction` opposing the current motion.
-Near rest it caps the friction magnitude on each axis at
-`abs(v_i) * max(0, 1 / (h * A_ii) - D_ii)`. For an isolated joint this is
-the force needed to stop it in one substep. A stationary joint contributes
-zero predicted friction. The cap treats each axis independently and does
-not solve simultaneous sticking or changes of direction within a substep.
-
-The linear damping term matches MuJoCo's `implicitfast` step. The pinned
-`mujoco_warp.solve_m` uses bare mass factors and omits both implicit damping
-and friction constraints. Solver-specific friction behavior, active joint
-limits, contacts and native drive forces on other DOFs can still bias the fit.
-Both controller paths reset target velocity to zero so source-USD target
-velocities do not change the fitted PD law.
-
-Passive bias reuses scratch buffers, the response's FK result and its DOF
-index maps through a small adapter to the pinned Newton internals. Check this
-adapter when updating Newton. Devices without Warp memory pools use eager
-external stepping.
+The bias calculation reuses scratch buffers and the response's forward
+kinematics through the pinned Newton internals. Check this integration when
+updating Newton. Devices without Warp memory pools use eager external stepping.
 
 VBD's native joint drive enforces neither `joint_effort_limit` nor
 `joint_velocity_limit`. Configuration validation warns for each VBD/native
