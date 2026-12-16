@@ -16,6 +16,9 @@ uv sync --extra dev
 
 - Reuse assets from `newton-assets` wherever possible.
 - Optimize examples for performance and avoid unnecessary computation.
+- Keep examples pure Python and run examples and tests entirely through `uv`.
+  Declare all dependencies in `pyproject.toml` and lock them with `uv`; asset
+  downloads are the only allowed external setup.
 
 ## Validate changes
 
