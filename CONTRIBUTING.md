@@ -12,6 +12,11 @@ Install the project and its development dependencies with
 uv sync --extra dev
 ```
 
+## Example guidelines
+
+- Reuse assets from `newton-assets` wherever possible.
+- Optimize examples for performance and avoid unnecessary computation.
+
 ## Validate changes
 
 For Python, library, or dependency changes, run the static checks and the tests
