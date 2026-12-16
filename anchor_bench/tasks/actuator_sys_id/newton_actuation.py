@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from copy import copy
 from typing import ClassVar, cast
 
 import newton
@@ -79,53 +78,24 @@ class NativePD(NewtonActuation):
 
 @wp.kernel
 # Warp's array subscription is its public kernel annotation syntax.
-def _update_response_armature(
-    armature: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
-    damping: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
-    dt: float,
-    effective_armature: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
-):
-    index = wp.tid()
-    effective_armature[index] = armature[index] + dt * damping[index]
-
-
-@wp.kernel
 def _sum_bias(
     gravity: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
     coriolis: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
-    damping: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
-    velocity: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
-    friction: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
-    articulation: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
-    local_dof: wp.array(dtype=wp.int32),  # pyright: ignore[reportInvalidTypeForm]
-    response: wp.array(dtype=float, ndim=3),  # pyright: ignore[reportInvalidTypeForm]
-    dt: float,
     bias: wp.array(dtype=float),  # pyright: ignore[reportInvalidTypeForm]
 ):
     index = wp.tid()
-    speed = velocity[index]
-    drag = damping[index] * speed
-    # Standalone joints have no response block (articulation = -1).
-    if friction[index] > 0.0 and articulation[index] >= 0:
-        # Freeze sliding direction for this substep. Cap the impulse at a
-        # stop on this axis, accounting for the damping already in drag.
-        axis = local_dof[index]
-        mobility = response[articulation[index], axis, axis]
-        if mobility > 0.0:
-            stop = wp.max(0.0, 1.0 / (dt * mobility) - damping[index]) * speed
-            drag += wp.clamp(stop, -friction[index], friction[index])
-    bias[index] = gravity[index] + coriolis[index] + drag
+    bias[index] = gravity[index] + coriolis[index]
 
 
 class ExternalImplicitPD(NewtonActuation):
     """Newton's implicit PD actuator with effort clamping and bias feedback.
 
     The PD law is solved against the coupled joint-space response, with the
-    gravity, Coriolis, damping and sliding friction at the current state, before
-    every physics substep. The response includes inertia, armature and the
-    implicit linear joint damping term. Stiction, limits and other native
-    drive forces remain active in physics but are absent from the prediction.
-    Velocity limits are not applied.
+    passive gravity and Coriolis bias at the current state, before every
+    physics substep. The response includes inertia and armature, but excludes
+    joint damping, friction, and limit effects from the actuator's prediction.
+    Those effects remain active in the physics solver. Velocity limits are not
+    applied.
     """
 
     def __init__(
@@ -152,14 +122,7 @@ class ExternalImplicitPD(NewtonActuation):
                 device=device,
             )
         )
-        # For linear passive damping D, the predicted velocity increment is
-        # h*(M+h*D)^-1*(tau-b-D*v). A shallow model copy lets Newton assemble
-        # that response through its armature term without modifying the model
-        # used by the physics solver. All other model arrays remain shared.
-        assert model.joint_armature is not None
-        predictor = copy(model)
-        predictor.joint_armature = wp.empty_like(model.joint_armature)
-        response = JointSpaceResponse(predictor)
+        response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array(dof_indices.ravel(), dtype=wp.uint32, device=device),
             drive=drive,
@@ -211,13 +174,6 @@ class ExternalImplicitPD(NewtonActuation):
     def before_substep(
         self, state: newton.State, control: newton.Control | None, dt: float
     ) -> None:
-        wp.launch(
-            _update_response_armature,
-            dim=self._model.joint_dof_count,
-            inputs=[self._model.joint_armature, self._model.joint_damping, dt],
-            outputs=[self._response.model.joint_armature],
-            device=self._model.device,
-        )
         self._response.refresh(state)
         # refresh already updates this private FK state without changing the
         # solver-owned poses. Reuse it and the persistent RNEA buffers.
@@ -231,18 +187,7 @@ class ExternalImplicitPD(NewtonActuation):
         wp.launch(
             _sum_bias,
             dim=self._model.joint_dof_count,
-            inputs=[
-                self._gravity,
-                self._coriolis,
-                self._model.joint_damping,
-                state.joint_qd,
-                self._model.joint_friction,
-                self._response._dof_articulation,
-                self._response._dof_local_index,
-                self._response.inverse_blocks,
-                dt,
-                self._bias,
-            ],
+            inputs=[self._gravity, self._coriolis, self._bias],
             device=self._model.device,
         )
         # The stepper always provides a control with joint efforts.
