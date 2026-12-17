@@ -15,12 +15,15 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
+from anchor_bench.core.simulation import SimulationContext
 from anchor_bench.schema.training import TrainingConfig
+from anchor_bench.tasks.train.data_processors.gru import RecordedDynamics
 from anchor_bench.tasks.train.normalization import (
     FeatureNormalization,
     NormalizationStatistics,
     fit_normalization,
 )
+from anchor_bench.tasks.train.position_loss import forecast_targets
 from anchor_bench.tasks.train.task import MappedTrainingSequence
 
 
@@ -35,11 +38,13 @@ class SequenceDataset(Dataset[tuple[Tensor, Tensor]]):
         stride: int,
         input_normalization: FeatureNormalization | None = None,
         target_normalization: FeatureNormalization | None = None,
+        dynamics: RecordedDynamics | None = None,
     ) -> None:
         """Convert mapped sequences to tensors and index their valid windows."""
 
         self._sequences: list[tuple[Tensor, Tensor]] = []
         self._window_indices: list[tuple[int, int]] = []
+        self.target_size = 0
         expected_shape: tuple[int, int] | None = None
 
         for sequence in sequences:
@@ -66,6 +71,9 @@ class SequenceDataset(Dataset[tuple[Tensor, Tensor]]):
                 input_values = input_normalization.normalize_array(input_values)
             if target_normalization is not None:
                 target_values = target_normalization.normalize_array(target_values)
+            if dynamics is not None:
+                target_values = forecast_targets(sequence, target_values, dynamics)
+            self.target_size = target_values.shape[1]
             inputs = torch.from_numpy(input_values.astype(np.float32, copy=False))
             targets = torch.from_numpy(target_values.astype(np.float32, copy=False))
             sequence_index = len(self._sequences)
@@ -187,6 +195,11 @@ def create_data_loaders(
         "stride": training.sequence.length,
         "input_normalization": normalization.inputs,
         "target_normalization": normalization.outputs,
+        "dynamics": (
+            RecordedDynamics(SimulationContext.current().model)
+            if training.loss.type == "torque_position"
+            else None
+        ),
     }
     train_dataset = SequenceDataset(split.training, **dataset_arguments)
     validation_dataset = SequenceDataset(split.validation, **dataset_arguments)

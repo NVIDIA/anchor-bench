@@ -22,7 +22,11 @@ from anchor_bench.mlops import get_active_run
 from anchor_bench.schema.training import LossConfig, OptimizerConfig, TrainingConfig
 from anchor_bench.tasks.train.data import SequenceDataset, create_data_loaders
 from anchor_bench.tasks.train.model_registry import get_model
-from anchor_bench.tasks.train.normalization import NormalizationStatistics
+from anchor_bench.tasks.train.normalization import (
+    FeatureNormalization,
+    NormalizationStatistics,
+)
+from anchor_bench.tasks.train.position_loss import TorquePositionLoss
 from anchor_bench.tasks.train.task import MappedTrainingSequence
 
 logger = logging.getLogger(__name__)
@@ -131,6 +135,13 @@ class Trainer:
                 output_feature=feedback.output,
             )
         self.data_loaders = create_data_loaders(dataset, config)
+        checkpoint = config.training.checkpoint
+        if (
+            checkpoint is not None
+            and checkpoint.select_by is not None
+            and not self.data_loaders.split.validation
+        ):
+            raise ValueError("Checkpoint selection requires validation experiments.")
         train_dataset = self.data_loaders.train.dataset
         if not isinstance(train_dataset, SequenceDataset):
             raise TypeError("Training loader must contain a SequenceDataset.")
@@ -151,7 +162,11 @@ class Trainer:
             input_size=train_dataset.input_size,
             output_size=train_dataset.output_size,
         ).to(self.device)
-        self.loss_function = _create_loss(config.training.loss)
+        self.loss_function = _create_loss(
+            config.training.loss,
+            float(config.dataset.resampling.dt),
+            self.data_loaders.normalization.outputs,
+        ).to(self.device)
         self._cuda_graphs_enabled = (
             enable_cuda_graphs
             and self.device.type == "cuda"
@@ -298,7 +313,13 @@ class Trainer:
                 self._log_epoch(epoch, training_loss, validation_loss)
 
             checkpoint = self.config.training.checkpoint
-            if checkpoint is not None and epoch % checkpoint.every_n_epochs == 0:
+            if checkpoint is not None and (
+                epoch % checkpoint.every_n_epochs == 0
+                or (
+                    checkpoint.select_by is not None
+                    and epoch == self.config.training.epochs
+                )
+            ):
                 self._save_checkpoint(epoch, history)
         self.model.eval()
         return TrainingResult(
@@ -678,9 +699,13 @@ def _feedback_columns(
     return tuple(selected), by_entity
 
 
-def _create_loss(config: LossConfig) -> nn.Module:
+def _create_loss(
+    config: LossConfig, dt: float, outputs: FeatureNormalization
+) -> nn.Module:
     """Create the configured regression loss function."""
 
+    if config.type == "torque_position":
+        return TorquePositionLoss(config, dt, outputs)
     if config.type == "mse":
         return nn.MSELoss()
     if config.type == "mae":
@@ -713,7 +738,7 @@ def _loader_nbytes(data_loader: DataLoader[tuple[Tensor, Tensor]]) -> int:
     return (
         len(dataset)
         * dataset.window_length
-        * (dataset.input_size + dataset.output_size)
+        * (dataset.input_size + dataset.target_size)
         * torch.tensor([], dtype=torch.float32).element_size()
     )
 

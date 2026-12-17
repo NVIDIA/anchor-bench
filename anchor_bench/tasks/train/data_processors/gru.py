@@ -237,18 +237,13 @@ class PreviousTorqueDataProcessor(BaseDataProcessor):
         return shifted
 
 
-class DynamicBiasDataProcessor(BaseDataProcessor):
-    """Generate MuJoCo ``qfrc_bias`` from recorded position and velocity."""
+class RecordedDynamics:
+    """Query Newton's CPU MuJoCo view at measured states without stepping it."""
 
-    def process(self) -> pd.DataFrame:
-        """Evaluate bias at every recorded state without advancing simulation."""
-
-        entities = _feature_entities(self.dataset, "actual_q")
-        _require_entity_columns(self.dataset, entities, ["actual_q", "actual_dq"])
-        model = self.simulation_context.model
-
+    def __init__(self, model: Any) -> None:
+        self.model = model
         newton = import_module("newton")
-        mujoco = import_module("mujoco")
+        self.mujoco = import_module("mujoco")
         solver_type = getattr(getattr(newton, "solvers", None), "SolverMuJoCo", None)
         if solver_type is None:
             raise RuntimeError("qfrc_bias requires newton.solvers.SolverMuJoCo.")
@@ -265,6 +260,16 @@ class DynamicBiasDataProcessor(BaseDataProcessor):
                 + "."
             )
 
+        self.solver = solver
+        self.default_qpos = np.array(solver.mj_data.qpos, dtype=np.float64, copy=True)
+
+    def evaluate(
+        self, dataset: pd.DataFrame, entities: list[str], *, include_mass: bool = False
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Return bias and optionally the coupled joint inertia in entity order."""
+
+        _require_entity_columns(dataset, entities, ["actual_q", "actual_dq"])
+        model, solver = self.model, self.solver
         labels = list(model.joint_label)
         joint_indices = [labels.index(entity) for entity in entities]
         mj_q_start = np.asarray(solver.mj_q_start.numpy(), dtype=np.int64)
@@ -292,24 +297,43 @@ class DynamicBiasDataProcessor(BaseDataProcessor):
             else np.asarray(dof_ref_source.numpy(), dtype=np.float64)
         )
 
-        positions = self.dataset[_entity_columns(entities, ["actual_q"])].to_numpy(
+        positions = dataset[_entity_columns(entities, ["actual_q"])].to_numpy(
             dtype=np.float64, copy=False
         )
-        velocities = self.dataset[_entity_columns(entities, ["actual_dq"])].to_numpy(
+        velocities = dataset[_entity_columns(entities, ["actual_dq"])].to_numpy(
             dtype=np.float64, copy=False
         )
-        default_qpos = np.array(solver.mj_data.qpos, dtype=np.float64, copy=True)
-        values = np.empty((len(self.dataset), len(entities)), dtype=np.float64)
-        for row in range(len(self.dataset)):
-            solver.mj_data.qpos[:] = default_qpos
+        values = np.empty((len(dataset), len(entities)), dtype=np.float64)
+        mass = np.empty((*values.shape, len(entities))) if include_mass else None
+        dense = (
+            np.empty((solver.mj_model.nv, solver.mj_model.nv)) if include_mass else None
+        )
+        indices = np.ix_(qd_addresses, qd_addresses)
+        for row in range(len(dataset)):
+            solver.mj_data.qpos[:] = self.default_qpos
             solver.mj_data.qvel[:] = 0.0
             solver.mj_data.qpos[q_addresses] = positions[row] + dof_ref[dof_addresses]
             solver.mj_data.qvel[qd_addresses] = velocities[row]
-            mujoco.mj_forward(solver.mj_model, solver.mj_data)
+            self.mujoco.mj_forward(solver.mj_model, solver.mj_data)
             values[row] = solver.mj_data.qfrc_bias[qd_addresses]
+            if mass is not None and dense is not None:
+                self.mujoco.mj_fullM(solver.mj_model, solver.mj_data, dense)
+                mass[row] = dense[indices]
 
         if not np.all(np.isfinite(values)):
             raise ValueError("SolverMuJoCo produced non-finite qfrc_bias values.")
+        return values, mass
+
+
+class DynamicBiasDataProcessor(BaseDataProcessor):
+    """Generate MuJoCo ``qfrc_bias`` from recorded position and velocity."""
+
+    def process(self) -> pd.DataFrame:
+        """Evaluate bias at every recorded state without advancing simulation."""
+
+        entities = _feature_entities(self.dataset, "actual_q")
+        dynamics = RecordedDynamics(self.simulation_context.model)
+        values, _ = dynamics.evaluate(self.dataset, entities)
         return pd.DataFrame(
             values,
             columns=pd.Index(

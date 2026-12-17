@@ -166,20 +166,30 @@ class TrainingTask(BaseTask[TrainingConfig]):
         from anchor_bench.tasks.train.validator_runner import ValidatorRunner
 
         evaluation_split = "test" if split.test else "validation"
-        evaluation_sequences = (
-            split.test if evaluation_split == "test" else split.validation
-        )
-        validation_dataset = create_validation_dataset(
-            dataset,
-            evaluation_sequences,
-        )
+        validators = artifact_config.validation.validators
+        checkpoint = artifact_config.training.checkpoint
+        validation_results = []
+        if checkpoint is not None and checkpoint.select_by is not None:
+            from anchor_bench.tasks.train.selection import select_checkpoint
 
-        validation_model = result.normalization.wrap(result.model)
-        validation_results = ValidatorRunner.run(
-            self.config.validation.validators,
-            model=validation_model,
-            validation_dataset=validation_dataset,
-        )
+            selected = select_checkpoint(
+                result,
+                artifact_config,
+                create_validation_dataset(dataset, split.validation),
+                output_directory,
+                trial=search_result.best_trial if search_result is not None else None,
+            )
+            if not split.test and len(validators) == 1:
+                validation_results = [selected]
+
+        if not validation_results:
+            validation_results = ValidatorRunner.run(
+                validators,
+                model=result.normalization.wrap(result.model),
+                validation_dataset=create_validation_dataset(
+                    dataset, split.test or split.validation
+                ),
+            )
 
         from anchor_bench.tasks.train.artifacts import save_training_artifacts
 

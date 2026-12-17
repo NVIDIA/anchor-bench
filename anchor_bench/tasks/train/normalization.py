@@ -57,7 +57,7 @@ class NormalizationStatistics:
     def wrap(self, model: nn.Module) -> nn.Module:
         """Expose a normalized model through a physical-unit inference interface."""
 
-        return _PhysicalUnitModel(model, self)
+        return _PhysicalUnitModel(model, self).eval()
 
 
 class _PhysicalUnitModel(nn.Module):

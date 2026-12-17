@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+import torch
 import yaml
 
 from anchor_bench.core.task_runner import TASKS, TaskRunner
@@ -538,3 +539,94 @@ def test_task_runner_registers_and_runs_training(
         trajectories["kind"] == "target", "feature"
     ].drop_duplicates().tolist() == ["shoulder/actual_effort"]
     assert trajectories["time_ns"].drop_duplicates().tolist() == timestamps
+
+
+@pytest.mark.parametrize(
+    ("scores", "expected_epoch", "use_test"),
+    [([0.1, 0.2], 2, True), ([0.1, 0.1], 2, False), ([0.2, 0.1], 3, False)],
+)
+def test_replay_selects_exported_weights_before_testing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scores: list[float],
+    expected_epoch: int,
+    use_test: bool,
+) -> None:
+    """Rank only this run's interval and final checkpoints on validation motions."""
+
+    data = _config_data("unused.parquet")
+    data["input_features"] = {"actual_q": None}
+    training = data["training"]
+    training["epochs"] = 3
+    training["checkpoint"] = {"every_n_epochs": 2, "select_by": "newton_position_rmse"}
+    data["validation"]["validators"] = [
+        {"name": "replay", "entrypoint": "newton_replay", "type": "simulation"}
+    ]
+    if use_test:
+        training.pop("validation_ratio")
+        training["split"] = {
+            "validation_experiments": ["step"],
+            "test_experiments": ["final"],
+        }
+    dataset = _aligned_dataset()
+    if use_test:
+        final = dataset.loc[["step"]].rename(
+            index={"step": "final"}, level="experiment"
+        )
+        dataset = pd.concat([dataset, final])
+    monkeypatch.setattr(
+        "anchor_bench.tasks.train.task.DatasetLoader.load",
+        lambda *args, **kwargs: dataset,
+    )
+    monkeypatch.setattr(
+        "anchor_bench.tasks.train.task.create_simulation_context",
+        lambda *args, **kwargs: None,
+    )
+    seen = []
+
+    def replay(validators, *, model, validation_dataset):
+        assert not model.training
+        assert len(validation_dataset.sequences) == 1
+        experiment = validation_dataset.sequences[0].experiment
+        seen.append(experiment)
+        if experiment == "final":
+            expected = torch.load(
+                tmp_path / "checkpoints/epoch-000002.pt",
+                map_location="cpu",
+                weights_only=True,
+            )
+            torch.testing.assert_close(
+                model.model.cpu().state_dict(),
+                expected["model_state_dict"],
+                rtol=0,
+                atol=0,
+            )
+            value = 0.9
+        else:
+            value = scores[len(seen) - 1]
+        return [
+            ValidationResult("replay", "simulation", {"aggregate/position/rmse": value})
+        ]
+
+    monkeypatch.setattr(
+        "anchor_bench.tasks.train.validator_runner.ValidatorRunner.run", replay
+    )
+    (tmp_path / "checkpoints").mkdir()
+    (tmp_path / "checkpoints/epoch-000001.pt").write_bytes(b"stale")
+    TrainingTask(TrainingConfig.model_validate(data)).run(tmp_path)
+    split = yaml.safe_load((tmp_path / "splits.yaml").read_text())
+    assert seen == split["validation"] * 2 + split["test"]
+    selection = yaml.safe_load((tmp_path / "checkpoint_selection.yaml").read_text())
+    assert selection["selected_epoch"] == expected_epoch
+    assert selection["position_rmse"] == min(scores)
+    model = torch.load(tmp_path / "model.pt", map_location="cpu", weights_only=True)
+    checkpoint = torch.load(
+        tmp_path / f"checkpoints/epoch-{expected_epoch:06d}.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+    torch.testing.assert_close(model, checkpoint["model_state_dict"], rtol=0, atol=0)
+    report = tmp_path / ("test.yaml" if use_test else "validation.yaml")
+    assert yaml.safe_load(report.read_text())[0]["metrics"][
+        "aggregate/position/rmse"
+    ] == (0.9 if use_test else min(scores))

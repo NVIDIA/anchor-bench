@@ -20,6 +20,7 @@ third_party/artifacts/h1/*
 !third_party/artifacts/h1/.gitkeep
 outputs/
 output/
+/codex_reports/
 mlruns/
 /data/
 inputs/datasets/

@@ -71,7 +71,9 @@ training:
     learning_rate: 0.001
     weight_decay: 0.0
   loss:
-    type: huber
+    type: torque_position
+    horizon_s: 0.1
+    position_weight: 1.0
     delta: 1.0
   gradient:
     clip_norm: 1.0
@@ -82,6 +84,7 @@ training:
     outputs: none
   checkpoint:
     every_n_epochs: 10
+    select_by: newton_position_rmse
 
 validation:
   validators:

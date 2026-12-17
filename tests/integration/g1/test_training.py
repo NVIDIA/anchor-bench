@@ -35,7 +35,7 @@ def test_trains_and_validates_g1_example(
     assert isinstance(config, TrainingConfig)
     data = config.model_dump(mode="json", exclude_none=True)
     data["training"]["epochs"] = 2
-    data["training"]["checkpoint"]["every_n_epochs"] = 2
+    data["training"]["checkpoint"]["every_n_epochs"] = 1
     config_path = tmp_path / config_name
     config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     output = tmp_path / Path(config_name).stem
@@ -57,3 +57,14 @@ def test_trains_and_validates_g1_example(
     assert (output / "history.yaml").is_file()
     assert (output / "validation.yaml").is_file()
     assert (output / "checkpoints" / "epoch-000002.pt").is_file()
+    selection = yaml.safe_load((output / "checkpoint_selection.yaml").read_text())
+    assert [row["epoch"] for row in selection["candidates"]] == [1, 2]
+    winner = min(selection["candidates"], key=lambda row: row["position_rmse"])
+    assert selection["selected_epoch"] == winner["epoch"]
+    metrics = yaml.safe_load((output / "validation.yaml").read_text())[0]["metrics"]
+    assert metrics["aggregate/position/rmse"] == winner["position_rmse"]
+    checkpoint = torch.load(
+        output / selection["selected_checkpoint"], map_location="cpu", weights_only=True
+    )
+    model = torch.load(output / "model.pt", map_location="cpu", weights_only=True)
+    torch.testing.assert_close(model, checkpoint["model_state_dict"], rtol=0, atol=0)

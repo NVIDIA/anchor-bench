@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import (
@@ -121,8 +122,17 @@ class HuberLossConfig(StrictBaseModel):
     delta: PositiveNumber
 
 
+class TorquePositionLossConfig(StrictBaseModel):
+    """Combine torque Huber loss with a short-window position forecast."""
+
+    type: Literal["torque_position"]
+    delta: PositiveNumber
+    position_weight: PositiveNumber
+    horizon_s: PositiveNumber
+
+
 LossConfig: TypeAlias = Annotated[
-    Union[MseLossConfig, MaeLossConfig, HuberLossConfig],
+    Union[MseLossConfig, MaeLossConfig, HuberLossConfig, TorquePositionLossConfig],
     Field(discriminator="type"),
 ]
 
@@ -137,6 +147,7 @@ class AugmentationConfig(StrictBaseModel):
 
 class CheckpointConfig(StrictBaseModel):
     every_n_epochs: PositiveInteger
+    select_by: Optional[Literal["newton_position_rmse"]] = None
 
 
 class NormalizationConfig(StrictBaseModel):
@@ -336,6 +347,36 @@ class TrainingConfig(BaseConfig):
     validation: TrainingValidationConfig
 
     @model_validator(mode="after")
+    def validate_torque_position_loss(self) -> TrainingConfig:
+        loss = self.training.loss
+        if loss.type != "torque_position":
+            return self
+        steps = loss.horizon_s / self.dataset.resampling.dt
+        if not math.isclose(steps, round(steps)) or not (
+            1 <= round(steps) < self.training.sequence.length
+        ):
+            raise ValueError(
+                "horizon_s must span a whole number of steps from 1 to sequence.length - 1."
+            )
+        if len(self.output_features) != 1 or not set(self.output_features) <= {
+            "actual_effort",
+            "torque",
+            "torque_residual",
+        }:
+            raise ValueError("torque_position requires one torque output feature.")
+        required = {"actual_q", "actual_dq"}
+        if "torque_residual" in self.output_features:
+            required.add("position_error")
+        if not required.issubset(self.input_features):
+            raise ValueError(f"torque_position requires inputs {sorted(required)}.")
+        for mapping in self.mapping.values():
+            if not set(mapping.outputs).issubset(mapping.inputs):
+                raise ValueError(
+                    "torque_position requires the state of each output joint."
+                )
+        return self
+
+    @model_validator(mode="after")
     def reject_explicit_null_optional_fields(self) -> TrainingConfig:
         for field_name in ("description", "tags", "search"):
             if (
@@ -343,6 +384,28 @@ class TrainingConfig(BaseConfig):
                 and getattr(self, field_name) is None
             ):
                 raise ValueError(f"{field_name} cannot be null")
+        checkpoint = self.training.checkpoint
+        if checkpoint is not None and checkpoint.select_by is not None:
+            if self.training.validation_ratio == 0:
+                raise ValueError(
+                    "Checkpoint selection requires validation experiments."
+                )
+            replay = [
+                validator
+                for validator in self.validation.validators
+                if validator.entrypoint == "newton_replay"
+            ]
+            signals = replay[0].config.get("signals", ["position"]) if replay else []
+            if (
+                len(replay) != 1
+                or replay[0].type != "simulation"
+                or not isinstance(signals, list)
+                or "position" not in signals
+            ):
+                raise ValueError(
+                    "Checkpoint selection requires one newton_replay validator "
+                    "with the position signal."
+                )
         feedback = self.training.feedback
         if feedback is not None:
             if feedback.input not in self.input_features:

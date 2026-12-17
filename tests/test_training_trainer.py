@@ -157,7 +157,11 @@ def test_trainer_builds_configured_loss(
     config_data = _config_data()
     config_data["training"]["loss"] = loss_config
     config = TrainingConfig.model_validate(config_data)
-    loss = _create_loss(config.training.loss)
+    loss = _create_loss(
+        config.training.loss,
+        float(config.dataset.resampling.dt),
+        FeatureNormalization("none", (0.0,), (1.0,)),
+    )
 
     assert isinstance(loss, expected_type)
     if isinstance(loss, nn.HuberLoss):

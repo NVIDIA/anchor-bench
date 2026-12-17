@@ -19,8 +19,8 @@ def position_error(command_q: Any, actual_q: Any) -> Any:
 def solver_pd(
     error: Any,
     actual_dq: Any,
-    kp: float,
-    kd: float,
+    kp: float | np.ndarray,
+    kd: float | np.ndarray,
 ) -> Any:
     """Return proportional-derivative solver effort."""
 
@@ -29,8 +29,8 @@ def solver_pd(
 
 def friction_torque(
     actual_dq: Any,
-    dry_friction: float,
-    viscous_friction: float,
+    dry_friction: float | np.ndarray,
+    viscous_friction: float | np.ndarray,
 ) -> Any:
     """Return dry plus viscous friction effort."""
 
