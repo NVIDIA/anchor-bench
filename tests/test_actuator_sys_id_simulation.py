@@ -17,6 +17,7 @@ from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
 from anchor_bench.tasks.actuator_sys_id import simulation as simulation_module
 from anchor_bench.tasks.actuator_sys_id import usd as usd_module
 from anchor_bench.tasks.actuator_sys_id.model import Candidate, Trajectory
+from anchor_bench.tasks.actuator_sys_id.newton_actuation import NativePD
 from anchor_bench.tasks.actuator_sys_id.parameter_space import create_parameter_space
 from anchor_bench.tasks.actuator_sys_id.simulation import (
     NewtonPopulationEvaluator,
@@ -216,6 +217,9 @@ def test_newton_evaluator_uses_shared_simulation_context(
             self.solver_settings = solver_settings
             configure_builder(self.template)
 
+        def set_before_substep(self, callback):
+            self.before_substep = callback
+
         def capture_step_graph(self, *, dt, substeps):
             self.captured_step = (dt, substeps)
             return True
@@ -244,6 +248,8 @@ def test_newton_evaluator_uses_shared_simulation_context(
 
     assert evaluator._simulation_context is context
     assert evaluator._simulation_context.control is context.control
+
+    assert not hasattr(context, "before_substep")
     np.testing.assert_allclose(evaluator._base_targets, [1.0, 2.0])
     assert context.created_world_count == config.num_envs
     assert context.template.joint_target_ke == [15.0]
@@ -265,7 +271,16 @@ def test_newton_evaluator_uses_shared_simulation_context(
 
     candidate: Candidate = {"hip": {"stiffness": 20.0}}
 
-    def write_usd(source, output, parameters, controller_clamps, config_metadata):
+    def write_usd(
+        source,
+        output,
+        parameters,
+        controller_clamps,
+        config_metadata,
+        *,
+        unlimited_velocity_joints,
+    ):
+        assert unlimited_velocity_joints == set()
         assert source == config.simulation.usd_path
         assert parameters == candidate
         assert controller_clamps == {
@@ -378,6 +393,9 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
         def assign(self, values):
             self.values = np.asarray(values, dtype=np.float32)
 
+        def zero_(self):
+            self.values.fill(0.0)
+
     class FakeSolver:
         def __init__(self):
             self.reset_states = []
@@ -396,7 +414,9 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
         joint_qd=FakeArray([0.0, 0.0]),
     )
     solver = FakeSolver()
+    target_velocity = FakeArray([7.0, -4.0])
     context = SimpleNamespace(
+        control=SimpleNamespace(joint_target_qd=target_velocity),
         model=object(),
         solver=solver,
         state=state,
@@ -408,6 +428,7 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
     evaluator._base_qd = np.asarray([0.0, 0.0], dtype=np.float32)
     evaluator._joint_q_indices = np.asarray([[0], [1]])
     evaluator._joint_dof_indices = np.asarray([[0], [1]])
+    evaluator._actuations = []
     fk_calls = []
     monkeypatch.setattr(
         simulation_module.newton,
@@ -417,6 +438,7 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
 
     evaluator._reset(np.asarray([0.75], dtype=np.float32))
 
+    np.testing.assert_array_equal(target_velocity.values, [0.0, 0.0])
     assert solver.reset_states == [state]
     assert fk_calls == [
         (context.model, state.joint_q, state.joint_qd, state),
@@ -464,6 +486,7 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
                 joint_q=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_qd=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_target_q=FakeArray([-9.0] * 6),
+                joint_target_qd=None,
                 joint_target_ke=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_target_kd=FakeArray([0.0, 0.0, 0.0, 0.0]),
                 joint_armature=FakeArray([0.0, 0.0, 0.0, 0.0]),
@@ -480,6 +503,7 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
             )
             self.control = SimpleNamespace(
                 joint_target_q=FakeArray([-9.0] * 6),
+                joint_target_qd=None,
             )
             self.solver = FakeSolver()
             self.step_dts = []
@@ -518,8 +542,15 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
     evaluator._base_targets = np.full(6, -9.0, dtype=np.float32)
     evaluator._base_model_arrays = {
         model_array_name: np.zeros(4, dtype=np.float32)
-        for model_array_name in evaluator._MODEL_ARRAYS.values()
+        for model_array_name in evaluator._PASSIVE_ARRAYS.values()
     }
+    evaluator._actuations = [
+        NativePD(
+            cast(Any, context.model),
+            joint_names=evaluator.joint_names,
+            dof_indices=evaluator._joint_dof_indices,
+        )
+    ]
     evaluator._device = cast(Any, "cpu")
     evaluator._joint_q_indices_device = cast(Any, object())
     score_sums = FakeScoreArray([0.0, 0.0])
@@ -601,3 +632,10 @@ def test_newton_evaluator_applies_candidates_and_scores_delayed_trajectories(
     assert score_sums.numpy_calls == 1
     assert context.solver.reset_states == [context.state]
     assert len(context.solver.changed_flags) == 1
+
+
+def test_external_controller_warns_about_ignored_velocity_limit(tmp_path):
+    data = _config(tmp_path).model_dump()
+    data["joint_parameters"][0]["controller"]["implementation"] = "external_implicit"
+    with pytest.warns(UserWarning, match="velocity_limit.*not applied"):
+        ActuatorSysIdConfig.model_validate(data)

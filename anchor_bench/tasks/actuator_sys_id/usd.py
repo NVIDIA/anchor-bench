@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Dict, Tuple, Union
 
@@ -40,12 +40,16 @@ def write_identified_usd_layer(
     best_parameters: Candidate,
     controller_clamps: Mapping[str, ControllerClamps],
     config_metadata: str,
+    *,
+    unlimited_velocity_joints: Collection[str] = (),
 ) -> Path:
     """Write a sparse USD layer containing fitted parameters and controller clamps.
 
     The resulting layer records the resolved configuration metadata, sublayers
     ``source_usd``, and authors only stronger joint opinions. It therefore remains
     dependent on the source asset rather than duplicating or flattening it.
+    ``unlimited_velocity_joints`` overrides inherited limits with infinity for
+    external actuators, whose fitted dynamics do not enforce velocity limits.
     """
 
     source_reference_path = Path(source_usd).expanduser().absolute()
@@ -133,7 +137,9 @@ def write_identified_usd_layer(
         _set_float(
             joint_override,
             "newton:velocityLimit",
-            float(clamps.velocity_limit) * velocity_scale,
+            float("inf")
+            if joint_name in unlimited_velocity_joints
+            else float(clamps.velocity_limit) * velocity_scale,
         )
 
     if not output_layer.Save():

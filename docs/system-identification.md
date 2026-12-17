@@ -126,6 +126,31 @@ For MuJoCo, `deterministic` accepts `not_guaranteed`, `run_to_run`, or
 `gpu_to_gpu` (or their integer enum values `0`, `1`, and `2`). These values are
 converted to Warp's determinism enum; `null` uses Warp's current default.
 
+`controller.implementation` selects how candidate gains are applied:
+
+- `native` (default): the solver's joint position drive. Clamp support depends
+  on the selected solver.
+- `external_implicit`: Newton's implicit external PD actuator. The PD law is
+  solved using Newton's `JointSpaceResponse` with gravity and Coriolis
+  bias feedback at the current state. Effort is clamped to
+  `clamps.effort_limit`. `clamps.velocity_limit` is not applied and configuration
+  validation warns about this. USD export authors an infinite
+  `newton:velocityLimit` for these joints, overriding any source-asset limit.
+  Fitted gains are exported to the same USD drive attributes; consumers that
+  use a native drive may behave slightly differently.
+
+Anchor Bench calls `JointSpaceResponse.refresh` on the physical Newton model
+before each substep. The pinned Newton response includes inertia and armature.
+The solver applies passive joint damping, dry friction and joint limits during
+simulation. The actuator prediction omits these effects and any native drive
+forces on other joints, which can bias fitted parameters. Both controller
+paths reset target velocity to zero so source-USD target velocities do not
+change the fitted PD law.
+
+The bias calculation reuses scratch buffers and the response's forward
+kinematics through the pinned Newton internals. Check this integration when
+updating Newton. Devices without Warp memory pools use eager external stepping.
+
 See [Dataset loading](datasets.md) for the Parquet contract and alias behavior.
 
 ## Run a custom task
