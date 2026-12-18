@@ -361,7 +361,8 @@ def test_before_substep_is_recorded_into_captured_graphs(
     assert ran == pytest.approx([0.1] * 4)
 
 
-def test_setting_a_callback_drops_a_captured_graph() -> None:
+@pytest.mark.parametrize("setter", ["set_before_substep", "set_after_interval"])
+def test_setting_a_callback_drops_a_captured_graph(setter: str) -> None:
     """Invalidate captured graphs so the next capture includes the callback."""
 
     recorder = GraphRecorder()
@@ -374,6 +375,35 @@ def test_setting_a_callback_drops_a_captured_graph() -> None:
     executor._graph = cast(Any, object())
     executor._graph_key = (0.1, 1)
 
-    executor.set_before_substep(None)
+    getattr(executor, setter)(None)
 
     assert executor._graph is None and executor._graph_key is None
+
+
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
+def test_after_interval_sees_canonical_state_after_odd_substeps(monkeypatch, captured):
+    recorder = GraphRecorder()
+    monkeypatch.setattr(
+        newton_stepper.wp, "ScopedCapture", lambda *, device: FakeCapture(recorder)
+    )
+    monkeypatch.setattr(newton_stepper.wp, "capture_launch", recorder.launch)
+    state = FakeState(recorder)
+    executor = _fake_executor(
+        state=state,
+        state_next=FakeState(recorder),
+        solver=FakeSolver(recorder),
+        control=SimpleNamespace(increment=1.0),
+    )
+    observed = []
+
+    def after(current):
+        assert current is state
+        recorder.record(lambda: observed.append(current.value))
+
+    executor.set_after_interval(after)
+    if captured:
+        executor.capture_graph(dt=0.3, substeps=3)
+    assert observed == []
+    executor.step(dt=0.3, substeps=3)
+    executor.step(dt=0.3, substeps=3)
+    assert observed == [3.0, 6.0]

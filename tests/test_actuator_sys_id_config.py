@@ -286,6 +286,22 @@ def test_controller_implementation_defaults_to_native(valid_config_data):
     assert config.joint_parameters[0].controller.implementation == "native"
 
 
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_model_rejects_nonpositive_trajectory_batch_size(valid_config_data, batch_size):
+    valid_config_data["trajectory_batch_size"] = batch_size
+    with pytest.raises(ValidationError, match="greater than or equal to 1"):
+        ActuatorSysIdConfig.model_validate(valid_config_data)
+
+
+@pytest.mark.parametrize("batch_size", [None, 1, 100])
+def test_model_accepts_trajectory_batch_size(valid_config_data, batch_size):
+    valid_config_data["trajectory_batch_size"] = batch_size
+    assert (
+        ActuatorSysIdConfig.model_validate(valid_config_data).trajectory_batch_size
+        == batch_size
+    )
+
+
 @pytest.mark.parametrize("mode", [None, "local", "block_sparse_typo"])
 @pytest.mark.parametrize(
     "bounds", [{"lower": 0.0, "upper": 0.8}, {"lower": 0.2, "upper": 0.2}]

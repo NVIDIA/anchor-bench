@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+from unittest.mock import Mock
 
 import newton
 import numpy as np
@@ -71,11 +72,15 @@ def Xform "Slider" (
     return asset
 
 
-def _evaluator(config: ActuatorSysIdConfig) -> NewtonPopulationEvaluator:
+def _evaluator(
+    config: ActuatorSysIdConfig, *, trajectory_count: int = 1
+) -> NewtonPopulationEvaluator:
     context = create_simulation_context(
         config.simulation.type, config.simulation.usd_path, fixed_base=True
     )
-    evaluator = context.create_sysid_evaluator(config, create_parameter_space(config))
+    evaluator = context.create_sysid_evaluator(
+        config, create_parameter_space(config), trajectory_count=trajectory_count
+    )
     assert isinstance(evaluator, NewtonPopulationEvaluator)
     return evaluator
 
@@ -370,6 +375,130 @@ def test_repeated_trajectory_reset_is_deterministic(
     assert not np.allclose(middle, first)
     np.testing.assert_allclose(repeated, first, rtol=1.0e-6, atol=1.0e-9)
     np.testing.assert_allclose(repeated_q.numpy(), positions, rtol=1.0e-6, atol=1.0e-7)
+
+
+@pytest.mark.parametrize(("solver_type", "implementation"), RUNTIMES)
+@pytest.mark.parametrize("batch_size", [2, None], ids=["partial-batch", "all"])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda:0",
+            marks=pytest.mark.skipif(
+                not wp.is_cuda_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_parallel_trajectories_match_one_at_a_time(
+    scalar_asset: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    solver_type: str,
+    implementation: str,
+    batch_size: int | None,
+    device: str,
+) -> None:
+    # Leaking padded steps into scores, mapping worlds to the wrong slot, or
+    # resetting every slot to one pose changes these against serial replay.
+    config = _config(
+        scalar_asset,
+        delay_ms=20,
+        buffer_time=0.02,
+        solver_type=solver_type,
+        implementation=implementation,
+    )
+    episodes = [
+        _trajectory(0.6, 0.23),
+        _trajectory(-0.7, -0.47, samples=13),
+        _trajectory(0.2, 0.5, samples=31),
+    ]
+    population = [_candidate(), _candidate(stiffness=80.0, armature=0.4)]
+    scores = {}
+    for name, size in (("serial", 1), ("parallel", batch_size)):
+        monkeypatch.setattr(SimulationContext, "_instance", None)
+        batched = config.model_copy(update={"trajectory_batch_size": size})
+        with wp.ScopedDevice(device):
+            evaluator = _evaluator(batched, trajectory_count=len(episodes))
+            prepared_batches = []
+            prepare_batch = evaluator._prepare_batch
+
+            def record_prepare(
+                batch, steps, calls=prepared_batches, prepare=prepare_batch
+            ):
+                calls.append(tuple(id(episode) for episode in batch))
+                return prepare(batch, steps)
+
+            monkeypatch.setattr(evaluator, "_prepare_batch", record_prepare)
+            step = Mock(wraps=evaluator._step_control_interval)
+            monkeypatch.setattr(evaluator, "_step_control_interval", step)
+            scores[name] = evaluator.evaluate(population, episodes).copy()
+            # 24, 12, 30 transitions split into [30, 24] and [12] with two slots.
+            assert step.call_count == {1: 66, 2: 42, None: 30}[size]
+            executor = evaluator._simulation_context._step_executor
+            first_graph = executor._graph
+            first_commands = evaluator._commands
+            if device.startswith("cuda"):
+                assert first_graph is not None
+            longer = [*episodes[:2], _trajectory(0.2, 0.5, samples=43)]
+            scores[name + "_longer"] = evaluator.evaluate(population, longer).copy()
+            assert evaluator._commands is not first_commands
+            assert evaluator._commands.shape[1] == 42
+            if device.startswith("cuda"):
+                assert executor._graph is not None
+                assert executor._graph is not first_graph
+            # Repeated generations reuse every prepared batch, including a
+            # final partial batch that must replace the full batch's data.
+            expected_batches = (
+                len(episodes) + evaluator.trajectory_slots - 1
+            ) // evaluator.trajectory_slots
+            assert len(prepared_batches) == 2 * expected_batches
+            repeated = evaluator.evaluate(population, longer)
+            np.testing.assert_allclose(
+                repeated, scores[name + "_longer"], rtol=1.0e-12, atol=0.0
+            )
+            assert len(prepared_batches) == 2 * expected_batches
+        assert evaluator.trajectory_slots == (size or len(episodes))
+
+    assert np.isfinite(scores["serial"]).all()
+    assert abs(scores["serial"][0] - scores["serial"][1]) > 1.0e-4
+    np.testing.assert_allclose(
+        scores["parallel"], scores["serial"], rtol=1.0e-12, atol=0.0
+    )
+    np.testing.assert_allclose(
+        scores["parallel_longer"], scores["serial_longer"], rtol=1.0e-12, atol=0.0
+    )
+
+
+@pytest.mark.parametrize("batch_size", [None, 99])
+def test_trajectory_batch_size_caps_allocated_worlds(
+    scalar_asset: Path, batch_size: int | None
+) -> None:
+    config = _config(scalar_asset).model_copy(
+        update={"trajectory_batch_size": batch_size}
+    )
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config, trajectory_count=3)
+    assert evaluator.trajectory_slots == 3
+    assert evaluator.world_count == config.num_envs * 3
+    assert evaluator._simulation_context.model.world_count == config.num_envs * 3
+    assert evaluator._commands.shape == (3, 1, 1)
+
+
+def test_second_evaluator_cannot_steal_single_transition_hook(
+    scalar_asset: Path,
+) -> None:
+    config = _config(scalar_asset)
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        context = evaluator._simulation_context
+        with pytest.raises(RuntimeError, match="one.*evaluator"):
+            NewtonPopulationEvaluator(config, create_parameter_space(config), context)
+        scores = evaluator.evaluate(
+            [_candidate(), _candidate()], [_trajectory(0.6, 0.5, samples=2)]
+        )
+        assert evaluator._commands.shape[1] == 1
+    assert np.all(scores > 0)
 
 
 def _native_runtime(
@@ -726,7 +855,7 @@ def test_sparse_vbd_accepts_prismatic_armature_pinned_to_zero(
 
 
 @pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
-def test_sparse_vbd_context_reuse_cannot_bypass_armature_validation(
+def test_sparse_vbd_revalidates_finalized_model_armature(
     scalar_asset: Path, solve: str
 ) -> None:
     config = _config(
@@ -737,11 +866,23 @@ def test_sparse_vbd_context_reuse_cannot_bypass_armature_validation(
     armature = config.joint_parameters[0].parameters.armature
     armature.lower = armature.upper = armature.initial = 0.0
     with wp.ScopedDevice("cpu"):
-        _evaluator(config)
+        evaluator = _evaluator(config)
         widened = config.model_copy(deep=True)
         widened.joint_parameters[0].parameters.armature.upper = 1.0
-        with pytest.raises(ValueError, match=r"parameters\.armature.*slide"):
+        with pytest.raises(RuntimeError, match="only one system identification"):
             _evaluator(widened)
+        # The context owns one evaluator. Exercise finalized-model validation
+        # directly so this branch remains covered without replacing its owner.
+        evaluator.config = widened
+        with pytest.raises(ValueError, match=r"parameters\.armature.*slide"):
+            evaluator._validate_vbd_armature(evaluator._simulation_context.model)
+        evaluator.config = config
+        scores = evaluator.evaluate(
+            [_candidate(armature=0.0), _candidate(stiffness=80.0, armature=0.0)],
+            [_trajectory(0.1, 0.0)],
+        )
+    assert np.isfinite(scores).all()
+    assert abs(scores[0] - scores[1]) > 1.0e-5
 
 
 @pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
@@ -765,8 +906,10 @@ def test_vbd_revolute_armature_updates_follow_candidate_worlds(
         evaluator = _evaluator(config)
         changed_bounds = config.model_copy(deep=True)
         changed_bounds.joint_parameters[0].parameters.armature.upper = 2.0
-        reused = _evaluator(changed_bounds)
-        assert reused._simulation_context is evaluator._simulation_context
+        with pytest.raises(RuntimeError, match="only one system identification"):
+            _evaluator(changed_bounds)
+        evaluator.config = changed_bounds
+        evaluator._validate_vbd_armature(evaluator._simulation_context.model)
         trajectory = _trajectory(0.1, 0.0)
         first = evaluator.evaluate(population, [trajectory]).copy()
         q = evaluator._simulation_context.state.joint_q
@@ -826,7 +969,7 @@ def Cube "floor" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {
         matches = contacts.rigid_contact_match_index
         assert matches is not None
         assert np.any(matches.numpy()[:count] >= 0)
-        evaluator._reset(np.asarray([0.0], dtype=np.float32))
+        evaluator._reset(np.asarray([[0.0]], dtype=np.float32))
         pipeline.collide(context.state, contacts)
         count = int(contacts.rigid_contact_count.numpy()[0])
         assert count > 0
@@ -864,3 +1007,49 @@ def test_string_determinism_reaches_native_solver_as_enum(scalar_asset: Path) ->
         repeated = evaluator.evaluate([_candidate(), _candidate()], [episode]).copy()
     np.testing.assert_allclose(first, 0.0, atol=1.0e-12)
     np.testing.assert_allclose(repeated, first, atol=1.0e-12)
+
+
+@pytest.mark.parametrize(("solver_type", "implementation"), RUNTIMES)
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda:0",
+            marks=pytest.mark.skipif(
+                not wp.is_cuda_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_direct_context_steps_preserve_targets_outside_replay(
+    scalar_asset, solver_type, implementation, device
+):
+    config = _config(
+        scalar_asset, solver_type=solver_type, implementation=implementation
+    )
+    with wp.ScopedDevice(device):
+        evaluator = _evaluator(config)
+        context = evaluator._simulation_context
+        targets = context.control.joint_target_q
+        assert targets is not None
+        if device.startswith("cuda"):
+            assert context._step_executor._graph is not None
+        targets.fill_(0.75)
+        context.step(dt=evaluator.control_dt, substeps=evaluator.control_substeps)
+        np.testing.assert_allclose(targets.numpy(), [0.75, 0.75])
+        np.testing.assert_array_equal(evaluator._step.numpy(), [0])
+        np.testing.assert_array_equal(evaluator._score_sums.numpy(), [0.0, 0.0])
+
+        population = [_candidate(), _candidate(stiffness=80.0)]
+        episodes = [_trajectory(0.6, 0.23)]
+        scores = evaluator.evaluate(population, episodes).copy()
+        counter = evaluator._step.numpy().copy()
+        sums = evaluator._score_sums.numpy().copy()
+        targets.fill_(0.25)
+        context.step(dt=evaluator.control_dt, substeps=evaluator.control_substeps)
+        np.testing.assert_allclose(targets.numpy(), [0.25, 0.25])
+        np.testing.assert_array_equal(evaluator._step.numpy(), counter)
+        np.testing.assert_array_equal(evaluator._score_sums.numpy(), sums)
+        repeated = evaluator.evaluate(population, episodes)
+        np.testing.assert_allclose(repeated, scores, rtol=1.0e-12, atol=0.0)

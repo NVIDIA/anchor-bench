@@ -26,8 +26,8 @@ uv run anchor-bench \
   --output outputs/so101_actuator_sysid
 ```
 
-The configuration evaluates up to 100 CMA-ES generations across 64 replicated
-worlds and may stop earlier when it reaches the configured convergence target.
+The configuration evaluates up to 100 CMA-ES generations with a population of
+64 candidates and may stop earlier when it reaches the configured convergence target.
 The first run downloads the trajectories into the Hugging Face cache; later
 runs reuse the cached files.
 
@@ -89,9 +89,38 @@ both are 0.005 seconds. Joint names must be unique across parameter groups and
 must match the canonical names produced by the dataset loader and authored in
 the USD.
 
-Optional top-level settings include `num_envs`, `buffer_time`, `seed`,
-`output_dir`, descriptive tags, and an [`mlops` block](mlops.md). The CMA-ES
-population contains at least two environments; `num_envs` defaults to 64.
+Optional top-level settings include `num_envs`, `trajectory_batch_size`,
+`buffer_time`, `seed`, `output_dir`, descriptive tags, and an
+[`mlops` block](mlops.md). `num_envs` is the CMA-ES population size: at least
+two, defaulting to 64.
+
+Each generation replays every trajectory for every candidate, using one
+Newton world per (candidate, trajectory slot) pair. The simulation holds
+`num_envs × slots` worlds. `slots` is the number of trajectories when
+`trajectory_batch_size` is omitted; otherwise, it is the configured batch
+size capped at the number of trajectories. The default replays all trajectories
+in one rollout. A smaller batch size reduces concurrent worlds and their GPU
+memory use, while reducing parallelism. Equal-length trajectories can benefit
+from replaying together through better GPU utilization. Batching preserves the
+same objective.
+
+When trajectories span multiple batches with more than one slot, the evaluator
+groups them longest first and preserves input order among equal lengths. This
+leaves the shortest trajectories in any partial final batch. The evaluator
+reuses this order across generations until the trajectory sequence changes.
+
+Each batch steps all allocated worlds until its longest trajectory ends. A
+shorter trajectory holds its last command and stops contributing to the score
+once it ends; score masks do not remove its physics work. Unused slots in a
+partial final batch also continue stepping without contributing to the score.
+For example, 31 trajectories of 100 transitions and one of 10,000 transitions
+require `32 × 10,000 = 320,000` world-intervals per candidate in the default
+batch, compared with `31 × 100 + 10,000 = 13,100` when replayed one at a time.
+For strongly uneven lengths, set `trajectory_batch_size: 1` to avoid this
+padding work, or choose a smaller batch to limit it while retaining some
+trajectory parallelism. The best size depends on trajectory lengths and GPU
+utilization as well as available memory.
+
 `buffer_time` excludes an aligned prefix of each recorded trajectory from the
 objective while still replaying its commands, allowing the simulated state to
 settle without advancing it ahead of the measurements.
@@ -114,7 +143,10 @@ shape attributes are read from the USD (for example
 that sublayers it. To support another Newton solver, subclass
 `NewtonSolverAdapter` (in `anchor_bench/core/simulation/newton_solvers.py`),
 override only the lifecycle steps that differ from the defaults, and add the
-class to `NEWTON_SOLVERS`.
+class to `NEWTON_SOLVERS`. Solver names and settings are checked before
+loading trajectories. Full solver construction follows dataset loading because
+its world count depends on the trajectory count; model-dependent constructor
+errors are reported then.
 
 MuJoCo requires `use_mujoco_contacts: true` (the default); `false` and `null`
 are rejected because the simulation context does not populate external contacts
@@ -163,8 +195,9 @@ block_sparse_joints`: VBD's default per-body solve diverges on this articulated
 arm and ignores revolute armature, which the coupled articulation solve
 simulates. Both sparse modes support armature only for revolute joints inside
 articulations. During USD template preparation, the runtime rejects nonzero
-armature bounds for prismatic or non-articulated joints before loading or
-tracking datasets. Pin both armature bounds to zero for these joints; setting
+armature bounds for prismatic or non-articulated joints before fitting or
+publishing dataset lineage and artifacts. Trajectories are loaded first to size
+the simulation worlds. Pin both armature bounds to zero for these joints; setting
 only the initial value to zero still permits unsupported fitted values.
 
 See [Dataset loading](datasets.md) for the Parquet contract and alias behavior.
@@ -181,6 +214,10 @@ The runtime loads the configured trajectories, evaluates optimizer candidates
 in the simulator selected by `simulation.type`, and stops when the optimizer
 reaches its iteration or convergence condition.
 
+A Newton simulation context supports one system identification evaluator.
+Constructing a second evaluator on the same context raises an error to preserve
+its simulation hooks. Reuse the evaluator across optimizer generations.
+
 ## Add another simulator
 
 System identification creates the `SimulationContext` registered for
@@ -189,6 +226,8 @@ and asks it for an evaluator. To support another simulator:
 
 1. Subclass `SimulationContext` and override `create_sysid_evaluator()` to
    return a `PopulationEvaluator` that scores candidates in that simulator.
+   Accept the keyword-only `trajectory_count` argument, the number of episodes
+   each evaluation replays, and use it to size parallel resources if needed.
 2. Optionally override `PopulationEvaluator.export_model()` to write the fitted
    model; the default writes nothing.
 3. Optionally override `PopulationEvaluator.run_summary()` to add fields to

@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from typing import List, Sequence
+from contextlib import contextmanager
+from typing import Iterator, List, Sequence
 
 import numpy as np
 import pandas as pd
@@ -31,7 +32,26 @@ def load_trajectories(
     alignment itself is unchanged by tracking.
     """
 
-    dataset = DatasetLoader.load(
+    with open_trajectories(
+        dataset_config,
+        joint_names=joint_names,
+        dataset_tracker=dataset_tracker,
+        upload_dataset=upload_dataset,
+    ) as trajectories:
+        return trajectories
+
+
+@contextmanager
+def open_trajectories(
+    dataset_config: ParquetDatasetConfig,
+    *,
+    joint_names: Sequence[str],
+    dataset_tracker: MLOpsRun | None = None,
+    upload_dataset: bool = False,
+) -> Iterator[List[Trajectory]]:
+    """Keep raw inputs available and unpublished until runtime setup succeeds."""
+
+    with DatasetLoader.open(
         dataset_config.source,
         dt=float(dataset_config.resampling.dt),
         dataset_tracker=dataset_tracker,
@@ -40,7 +60,13 @@ def load_trajectories(
         upload_dataset=upload_dataset,
         joint_name_mapping=dataset_config.joint_name_mapping,
         feature_name_mapping=dataset_config.feature_name_mapping,
-    )
+    ) as dataset:
+        yield _trajectories_from_dataset(dataset, joint_names)
+
+
+def _trajectories_from_dataset(
+    dataset: pd.DataFrame, joint_names: Sequence[str]
+) -> List[Trajectory]:
     _validate_index(dataset)
 
     command_columns = [f"{joint}/command_q" for joint in joint_names]

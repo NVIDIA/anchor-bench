@@ -70,12 +70,16 @@ legitimately needs longer than 30 seconds without making progress.
 
 ### Dataset inputs
 
-Training and system-identification runs automatically log their source Parquet
-file as a dataset input. Tracking always records the configured source, a
-SHA-256 digest of the acquired file, its size, raw row count and columns, and
-the dataset context. Resampling and preprocessing remain part of the flattened
-task configuration, so the source fingerprint and transformations can be
-inspected together.
+Training and system-identification runs log their source Parquet files as
+dataset inputs after loading and resampling succeed. System identification also
+waits for trajectory validation and evaluator initialization. A failure before
+that publication point leaves no dataset lineage or requested payload upload,
+including a resampling failure in a training run.
+
+Each published input records the configured source, a SHA-256 digest of the
+acquired file, its size, raw row count and columns, and the dataset context.
+Resampling and preprocessing remain part of the flattened task configuration,
+so the source fingerprint and transformations can be inspected together.
 
 Dataset bytes are not uploaded by default. Enable payload upload explicitly
 when the tracking store is an appropriate home for the source data:

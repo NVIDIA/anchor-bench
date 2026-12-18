@@ -62,11 +62,39 @@ class DatasetLoader:
         joint_name_mapping: Optional[Mapping[str, str]] = None,
         feature_name_mapping: Optional[Mapping[str, str]] = None,
     ) -> pd.DataFrame:
-        """Acquire, optionally track, and resample one or more Parquet files.
+        """Acquire, resample, and publish one or more Parquet inputs."""
 
-        Each materialized file is reported before concatenation and resampling.
-        Optional upload also happens here so remotely downloaded data still exists
-        until the backend has finished consuming it.
+        with DatasetLoader.open(
+            source,
+            dt=dt,
+            http_timeout_seconds=http_timeout_seconds,
+            dataset_tracker=dataset_tracker,
+            dataset_name=dataset_name,
+            dataset_context=dataset_context,
+            upload_dataset=upload_dataset,
+            joint_name_mapping=joint_name_mapping,
+            feature_name_mapping=feature_name_mapping,
+        ) as dataset:
+            return dataset
+
+    @staticmethod
+    @contextmanager
+    def open(
+        source: Union[str, Path, HuggingFaceDatasetSource],
+        *,
+        dt: float,
+        http_timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        dataset_tracker: Optional[MLOpsRun] = None,
+        dataset_name: str = "dataset",
+        dataset_context: str = "input",
+        upload_dataset: bool = False,
+        joint_name_mapping: Optional[Mapping[str, str]] = None,
+        feature_name_mapping: Optional[Mapping[str, str]] = None,
+    ) -> Iterator[pd.DataFrame]:
+        """Yield resampled data and publish inputs only after normal exit.
+
+        Materialized files remain available through publication, including remote
+        downloads. A failed consumer leaves no dataset lineage or uploaded bytes.
         """
 
         with DatasetLoader._get_files(
@@ -81,6 +109,24 @@ class DatasetLoader:
                     dataset_file.source,
                 )
                 datasets.append(dataset)
+            dataset = pd.concat(datasets, ignore_index=True)
+            resampled = DatasetLoader._resample(
+                dataset,
+                dt,
+                joint_name_mapping=joint_name_mapping,
+                feature_name_mapping=feature_name_mapping,
+            )
+            logger.info(
+                "Loaded dataset source=%s files=%d rows=%d resampled_rows=%d dt=%s",
+                source,
+                len(datasets),
+                len(dataset.index),
+                len(resampled.index),
+                dt,
+            )
+            yield resampled
+
+            for dataset_file, dataset in zip(dataset_files, datasets):
                 if dataset_tracker is not None:
                     file_name = dataset_file.metadata.get(
                         "repo_path", dataset_file.path.stem
@@ -111,22 +157,6 @@ class DatasetLoader:
                         metadata=metadata,
                         upload=upload_dataset,
                     )
-        dataset = pd.concat(datasets, ignore_index=True)
-        resampled = DatasetLoader._resample(
-            dataset,
-            dt,
-            joint_name_mapping=joint_name_mapping,
-            feature_name_mapping=feature_name_mapping,
-        )
-        logger.info(
-            "Loaded dataset source=%s files=%d rows=%d resampled_rows=%d dt=%s",
-            source,
-            len(datasets),
-            len(dataset.index),
-            len(resampled.index),
-            dt,
-        )
-        return resampled
 
     @staticmethod
     @contextmanager

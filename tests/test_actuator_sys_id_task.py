@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -10,6 +13,7 @@ import pandas as pd
 import pytest
 import yaml
 
+import anchor_bench.data.loader as loader_module
 from anchor_bench.core.simulation.newton_solvers import get_solver_adapter
 from anchor_bench.errors import DatasetAlignmentError
 from anchor_bench.mlops import MLOpsRun, bind_active_run
@@ -99,7 +103,7 @@ def test_load_trajectories_aligns_commanded_and_measured_data(
         index=index,
     )
 
-    def fake_load(
+    def fake_open(
         path,
         *,
         dt,
@@ -118,11 +122,11 @@ def test_load_trajectories_aligns_commanded_and_measured_data(
         assert upload_dataset is False
         assert joint_name_mapping == {}
         assert feature_name_mapping == {}
-        return dataset
+        return nullcontext(dataset)
 
     monkeypatch.setattr(
-        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.load",
-        fake_load,
+        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.open",
+        fake_open,
     )
 
     trajectories = load_trajectories(
@@ -235,12 +239,59 @@ def test_load_trajectories_rejects_an_episode_without_a_transition(
         ),
     )
     monkeypatch.setattr(
-        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.load",
-        lambda *args, **kwargs: dataset,
+        "anchor_bench.tasks.actuator_sys_id.dataset.DatasetLoader.open",
+        lambda *args, **kwargs: nullcontext(dataset),
     )
 
     with pytest.raises(DatasetAlignmentError, match="at least two aligned samples"):
         load_trajectories(_config(tmp_path).dataset, joint_names=["hip"])
+
+
+@pytest.mark.parametrize("valid", [False, True], ids=["invalid", "valid"])
+def test_eager_trajectory_loading_publishes_only_after_successful_parsing(
+    tmp_path, valid
+):
+    source = tmp_path / "recording.parquet"
+    pd.DataFrame(
+        {
+            "time_ns": [0, 5_000_000, 0, 5_000_000],
+            "experiment": ["wave"] * 4,
+            "field": ["hip/command_q"] * 2
+            + ["hip/actual_q" if valid else "hip/actual_dq"] * 2,
+            "value": [0.0, 1.0, 0.1, 0.8],
+        }
+    ).to_parquet(source, index=False)
+    config = _config(tmp_path)
+    config.dataset.source = str(source)
+    tracker = Mock(spec=MLOpsRun)
+    tracker.log_dataset.side_effect = lambda dataset, **kwargs: MLOpsRun.log_dataset(
+        tracker, dataset, **kwargs
+    )
+
+    if valid:
+        trajectories = load_trajectories(
+            config.dataset,
+            joint_names=["hip"],
+            dataset_tracker=tracker,
+            upload_dataset=True,
+        )
+        np.testing.assert_allclose(trajectories[0].measured_position, [[0.1], [0.8]])
+        tracker.log_params.assert_any_call(
+            {"datasets/system-identification-dataset/uploaded": True}
+        )
+        tracker.log_artifact.assert_called_once_with(
+            source, collection="system-identification-dataset", artifact_type="dataset"
+        )
+    else:
+        with pytest.raises(DatasetAlignmentError, match="missing fields: hip/actual_q"):
+            load_trajectories(
+                config.dataset,
+                joint_names=["hip"],
+                dataset_tracker=tracker,
+                upload_dataset=True,
+            )
+        tracker.log_params.assert_not_called()
+        tracker.log_artifact.assert_not_called()
 
 
 def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
@@ -292,14 +343,19 @@ def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
         written.update(values)
 
     monkeypatch.setattr(
-        task_module, "load_trajectories", lambda *args, **kwargs: [trajectory]
+        task_module,
+        "open_trajectories",
+        lambda *args, **kwargs: nullcontext([trajectory]),
     )
     monkeypatch.setattr(task_module, "create_optimizer", lambda *args: FakeOptimizer())
     requested_context = {}
 
     class FakeContext:
-        def create_sysid_evaluator(self, task_config, parameter_space):
+        def create_sysid_evaluator(
+            self, task_config, parameter_space, *, trajectory_count
+        ):
             assert task_config is config
+            assert trajectory_count == 1
             return FakeEvaluator()
 
     def create_context(backend, usd_path, *, fixed_base):
@@ -387,6 +443,8 @@ def test_writes_fitted_parameters_and_generation_history(tmp_path):
     [
         ("warp-mujoco", {}, "Unknown Newton solver"),
         ("warp_mujoco", {"ls_iteration": 2}, r"settings\.ls_iteration"),
+        ("warp_mujoco", {"update_data_interval": 2}, "update_data_interval"),
+        ("warp_mujoco", {"deterministic": "unknown"}, "deterministic"),
     ],
 )
 def test_solver_errors_fail_before_dataset_loading(
@@ -409,6 +467,107 @@ def test_solver_errors_fail_before_dataset_loading(
     monkeypatch.setattr(
         task_module, "create_simulation_context", lambda *a, **k: Context()
     )
-    monkeypatch.setattr(task_module, "load_trajectories", unexpected_dataset_load)
+    monkeypatch.setattr(task_module, "open_trajectories", unexpected_dataset_load)
     with pytest.raises(ValueError, match=message):
         ActuatorSysIdTask(config).run(tmp_path)
+
+
+@pytest.mark.parametrize("runtime_fails", [False, True])
+@pytest.mark.parametrize("upload", [False, True])
+def test_dataset_publication_waits_for_runtime_initialization(
+    tmp_path, monkeypatch, runtime_fails, upload
+):
+    raw = pd.DataFrame(
+        {
+            "time_ns": [0, 5_000_000, 0, 5_000_000],
+            "experiment": ["wave"] * 4,
+            "field": ["hip/command_q"] * 2 + ["hip/actual_q"] * 2,
+            "value": [0.0, 1.0, 0.1, 0.8],
+        }
+    )
+    config = _config(
+        tmp_path,
+        dataset={
+            "type": "parquet",
+            "source": "https://huggingface.co/datasets/example/resolve/main/raw.parquet",
+            "resampling": {"type": "uniform", "dt": 0.005},
+        },
+        mlops={"upload_dataset": upload},
+    )
+    events = []
+    downloads = []
+    published = []
+    mlops_run = Mock(spec=MLOpsRun)
+
+    def download(source, output_folder, **kwargs):
+        events.append("download")
+        path = Path(output_folder) / "raw.parquet"
+        raw.to_parquet(path, index=False)
+        downloads.append(path)
+        return path
+
+    def log_dataset(dataset, **kwargs):
+        events.append("lineage")
+        pd.testing.assert_frame_equal(dataset, raw)
+        assert kwargs["source"] == config.dataset.source
+        assert kwargs["name"] == "system-identification-dataset"
+        assert kwargs["context"] == "system-identification"
+        assert kwargs["upload"] is upload
+        assert kwargs["path"].exists()
+        published.append(kwargs)
+        MLOpsRun.log_dataset(mlops_run, dataset, **kwargs)
+
+    def log_artifact(path, *, collection, artifact_type):
+        if artifact_type == "dataset":
+            events.append("dataset-artifact")
+            assert Path(path).read_bytes()
+        else:
+            events.append("output-artifact")
+
+    class Evaluator(PopulationEvaluator):
+        def evaluate(self, population, trajectories):
+            raise AssertionError("converged optimizer must not evaluate")
+
+    class Context:
+        def create_sysid_evaluator(
+            self, task_config, parameter_space, *, trajectory_count
+        ):
+            assert trajectory_count == 1
+            events.append("initialize")
+            if runtime_fails:
+                raise RuntimeError("runtime initialization failed")
+            return Evaluator()
+
+    mlops_run.log_dataset.side_effect = log_dataset
+    mlops_run.log_artifact.side_effect = log_artifact
+    monkeypatch.setattr(loader_module, "download_from_huggingface", download)
+    monkeypatch.setattr(
+        task_module, "create_simulation_context", lambda *args, **kwargs: Context()
+    )
+    monkeypatch.setattr(
+        task_module,
+        "create_optimizer",
+        lambda *args: SimpleNamespace(
+            converged=True, best_candidate=np.zeros(5), best_score=0.5
+        ),
+    )
+    monkeypatch.setattr(
+        task_module, "write_artifacts", lambda *args, **kwargs: events.append("outputs")
+    )
+    with bind_active_run(mlops_run):
+        if runtime_fails:
+            with pytest.raises(RuntimeError, match="runtime initialization failed"):
+                ActuatorSysIdTask(config).run(tmp_path)
+        else:
+            ActuatorSysIdTask(config).run(tmp_path)
+
+    expected = ["download", "initialize"]
+    if not runtime_fails:
+        expected += ["lineage"]
+        if upload:
+            expected += ["dataset-artifact"]
+        expected += ["outputs", "output-artifact"]
+    assert events == expected
+    assert len(published) == (0 if runtime_fails else 1)
+    assert len(downloads) == 1
+    assert not downloads[0].exists()

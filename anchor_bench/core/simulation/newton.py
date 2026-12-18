@@ -21,6 +21,7 @@ from anchor_bench.core.simulation.newton_solvers import (
     get_solver_adapter,
 )
 from anchor_bench.core.simulation.newton_stepper import (
+    AfterInterval,
     BeforeSubstep,
     NewtonStepExecutor,
 )
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
     from anchor_bench.tasks.actuator_sys_id.objective import PopulationEvaluator
     from anchor_bench.tasks.actuator_sys_id.parameter_space import ParameterSpace
+    from anchor_bench.tasks.actuator_sys_id.simulation import NewtonPopulationEvaluator
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,7 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
     _contacts: newton.Contacts | None
     _solver: newton.solvers.SolverBase
     _step_executor: NewtonStepExecutor
+    _sysid_evaluator: NewtonPopulationEvaluator | None = None
 
     def __init__(
         self,
@@ -66,14 +69,20 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
             self._initialized = False
 
     def create_sysid_evaluator(
-        self, config: ActuatorSysIdConfig, parameter_space: ParameterSpace
+        self,
+        config: ActuatorSysIdConfig,
+        parameter_space: ParameterSpace,
+        *,
+        trajectory_count: int = 1,
     ) -> PopulationEvaluator:
         # Imported here because the evaluator module depends on this one.
         from anchor_bench.tasks.actuator_sys_id.simulation import (
             NewtonPopulationEvaluator,
         )
 
-        return NewtonPopulationEvaluator(config, parameter_space, self)
+        return NewtonPopulationEvaluator(
+            config, parameter_space, self, trajectory_count=trajectory_count
+        )
 
     def initialize(
         self,
@@ -226,6 +235,30 @@ class NewtonSimulationContext(SimulationContext[newton.Model, newton.State]):
 
         self._ensure_initialized()
         self._step_executor.set_before_substep(callback)
+
+    @property
+    def after_interval(self) -> AfterInterval | None:
+        """Return the currently registered interval callback."""
+
+        self._ensure_initialized()
+        return self._step_executor._after_interval
+
+    def set_after_interval(self, callback: AfterInterval | None) -> None:
+        """Register work to run after each interval on the canonical state.
+
+        Python callbacks run eagerly or during graph capture. Graph replay runs
+        their captured device operations without calling Python again. For a
+        Python notification after every step, use eager stepping or notify
+        separately outside the graph.
+        """
+
+        evaluator = self._sysid_evaluator
+        if evaluator is not None and callback != evaluator._after_interval:
+            raise RuntimeError(
+                "after-interval callback is owned by the system identification evaluator"
+            )
+        self._ensure_initialized()
+        self._step_executor.set_after_interval(callback)
 
     def step(self, *, dt: float, substeps: int = 1) -> None:
         """Advance every world over one eager or graph-captured interval."""

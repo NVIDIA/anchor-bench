@@ -15,6 +15,7 @@ import warp as wp
 logger = logging.getLogger(__name__)
 
 BeforeSubstep = Callable[[newton.State, "newton.Control | None", float], None]
+AfterInterval = Callable[[newton.State], None]
 
 
 class NewtonStepExecutor:
@@ -46,6 +47,7 @@ class NewtonStepExecutor:
         self._graph: wp.Graph | None = None
         self._graph_key: tuple[float, int] | None = None
         self._before_substep: BeforeSubstep | None = None
+        self._after_interval: AfterInterval | None = None
 
     @property
     def state(self) -> newton.State:
@@ -66,6 +68,21 @@ class NewtonStepExecutor:
         """
 
         self._before_substep = callback
+        self._graph = None
+        self._graph_key = None
+
+    def set_after_interval(self, callback: AfterInterval | None) -> None:
+        """Register ``callback(state)`` after an interval on the canonical state.
+
+        Python callbacks run eagerly or during graph capture. Graph replay runs
+        their captured device operations without calling Python again. For a
+        Python notification after every step, use eager stepping or notify
+        separately outside the graph.
+
+        Any captured graph is dropped so the next capture includes the callback.
+        """
+
+        self._after_interval = callback
         self._graph = None
         self._graph_key = None
 
@@ -138,6 +155,8 @@ class NewtonStepExecutor:
                 canonical.assign(state_next)
             else:
                 state, state_next = state_next, state
+        if self._after_interval is not None:
+            self._after_interval(canonical)
 
     def _step_once(
         self,
