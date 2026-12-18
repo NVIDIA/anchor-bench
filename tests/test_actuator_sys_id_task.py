@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import csv
+import logging
 from unittest.mock import Mock
 
 import numpy as np
@@ -20,6 +22,7 @@ from anchor_bench.tasks.actuator_sys_id.dataset import load_trajectories
 from anchor_bench.tasks.actuator_sys_id.model import GenerationRecord, Trajectory
 from anchor_bench.tasks.actuator_sys_id.objective import PopulationEvaluator
 from anchor_bench.tasks.actuator_sys_id.optimizer import OptimizationStep
+from anchor_bench.tasks.actuator_sys_id.refinement import RefinementRound
 from anchor_bench.tasks.actuator_sys_id.task import ActuatorSysIdTask
 
 
@@ -318,7 +321,12 @@ def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
 
     assert result == output_directory
     assert written["best_mse"] == pytest.approx(0.25)
-    assert written["summary_fields"] == {}
+    assert written["summary_fields"]["selected_stage"] == "cmaes"
+    assert [row["status"] for row in written["summary_fields"]["stages"]] == [
+        "global fit",
+        "disabled",
+        "disabled",
+    ]
     assert requested_context == {
         "backend": "newton",
         "usd_path": config.simulation.usd_path,
@@ -343,6 +351,136 @@ def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
         collection="sysid-output",
         artifact_type="actuator-sysid",
     )
+
+
+def test_task_exports_refined_fit_and_records_bound_changes(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    config = _config(
+        tmp_path,
+        num_envs=6,
+        optimizer={
+            "type": "python-cmaes",
+            "sigma": 0.25,
+            "epsilon": 0.001,
+            "max_iterations": 1,
+        },
+    )
+    trajectory = Trajectory("wave", ["hip"], np.zeros((2, 1)), np.zeros((2, 1)))
+    monkeypatch.setattr(
+        task_module, "load_trajectories", lambda *args, **kwargs: [trajectory]
+    )
+    exported = {}
+
+    class Evaluator(PopulationEvaluator):
+        def evaluate(self, population, trajectories):
+            return np.mean(self.residuals(population, trajectories) ** 2, axis=0)
+
+        def residuals(self, population, trajectories):
+            assert list(trajectories) == [trajectory]
+            target = {
+                "stiffness": 36.0,
+                "damping": 5.0,
+                "armature": 0.05,
+                "dry_friction": 0.4,
+                "viscous_friction": 1.0,
+            }
+            return np.array(
+                [[c["hip"][k] - v for k, v in target.items()] for c in population]
+            ).T
+
+        def export_model(self, best, output_dir):
+            exported.update(best)
+
+    context = Mock()
+    context.create_sysid_evaluator.return_value = Evaluator()
+    monkeypatch.setattr(
+        task_module, "create_simulation_context", lambda *args, **kwargs: context
+    )
+    ActuatorSysIdTask(config).run(tmp_path)
+    summary = yaml.safe_load((tmp_path / "run_summary.yaml").read_text())
+    best = yaml.safe_load((tmp_path / "best_params.yaml").read_text())
+    assert exported == best["parameters"]
+    assert best["parameters"]["hip"]["stiffness"] == pytest.approx(36.0)
+    assert summary["best_mse"] == best["best_mse"] < 1.0e-10
+    assert summary["cmaes_best_mse"] > summary["best_mse"]
+    assert summary["selected_stage"] == "adaptive"
+    for label in (
+        "CMA-ES",
+        "Hybrid (fixed)",
+        "Adaptive bounds",
+        "Selected stage=adaptive",
+    ):
+        assert label in caplog.text
+    with (tmp_path / "stage_comparison.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [row["stage"] for row in rows] == ["cmaes", "hybrid", "adaptive"]
+    assert [row["selected"] for row in rows] == ["False", "False", "True"]
+    for row, stage in zip(rows, summary["stages"], strict=True):
+        data = yaml.safe_load(
+            (tmp_path / "stages" / row["stage"] / "best_params.yaml").read_text()
+        )
+        assert data["best_mse"] == float(row["position_mse"]) == stage["position_mse"]
+        assert float(row["position_rmse"]) ** 2 == pytest.approx(data["best_mse"])
+    assert float(rows[0]["position_mse"]) == summary["cmaes_best_mse"]
+    assert float(rows[1]["position_mse"]) == summary["refinement"][0]["best_mse"]
+    assert float(rows[2]["position_mse"]) == best["best_mse"]
+    assert summary["refinement"][1]["changes"] == [
+        {
+            "joint": "hip",
+            "parameter": "stiffness",
+            "side": "upper",
+            "previous": 30.0,
+            "proposed": 45.0,
+        }
+    ]
+
+
+def test_source_is_reference_only_even_when_it_has_the_lowest_error(tmp_path):
+    export = Mock(return_value=None)
+    summary = task_module.write_stage_comparison(
+        tmp_path, {"hip": {"stiffness": 20.0}}, 0.25, [], None, export, source_mse=0.0
+    )
+    assert summary["selected_stage"] == "cmaes"
+    with (tmp_path / "stage_comparison.csv").open() as stream:
+        source, cmaes, *_ = csv.DictReader(stream)
+    assert source["stage"] == "source" and source["selected"] == "False"
+    assert float(source["position_rmse"]) == 0.0
+    assert cmaes["selected"] == "True"
+    assert not (tmp_path / "stages" / "source").exists()
+    export.assert_called_once()
+
+
+def test_stage_comparison_distinguishes_no_improvement_from_no_retry(tmp_path):
+    config = _config(tmp_path)
+    candidate = {"hip": {"stiffness": 20.0}}
+    export = Mock(return_value=None)
+    task_module.write_stage_comparison(
+        tmp_path,
+        candidate,
+        0.25,
+        [RefinementRound([], 1, 0.30, False, 0.25, candidate)],
+        config.optimizer.refinement,
+        export,
+    )
+    with (tmp_path / "stage_comparison.csv").open() as stream:
+        baseline, hybrid, adaptive = csv.DictReader(stream)
+    assert baseline["selected"] == "True"
+    assert hybrid["status"] == "kept previous fit"
+    assert float(hybrid["position_mse"]) == 0.25
+    assert adaptive["status"] == "no eligible bounds"
+    assert adaptive["position_mse"] == ""
+    assert not (tmp_path / "stages" / "adaptive").exists()
+    assert export.call_count == 2
+
+    folder = tmp_path / "stages" / "hybrid"
+    (folder / "identified.usda").write_text("old model")
+    (folder / "notes.txt").write_text("user notes")
+    task_module.write_stage_comparison(tmp_path, candidate, 0.25, [], None, export)
+    assert not (folder / "best_params.yaml").exists()
+    assert not (folder / "identified.usda").exists()
+    assert (folder / "notes.txt").read_text() == "user notes"
 
 
 def test_writes_fitted_parameters_and_generation_history(tmp_path):

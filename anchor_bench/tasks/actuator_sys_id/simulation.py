@@ -16,6 +16,8 @@ import warp as wp
 from pydantic import JsonValue
 
 from anchor_bench.core.simulation.newton import NewtonSimulationContext
+from anchor_bench.core.simulation.newton_solvers import get_solver_adapter
+from anchor_bench.core.simulation.newton_stepper import NewtonStepExecutor
 from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
 from anchor_bench.tasks.actuator_sys_id.model import Candidate, Trajectory
 from anchor_bench.tasks.actuator_sys_id.objective import PopulationEvaluator
@@ -58,6 +60,40 @@ def _accumulate_position_error(
     score_sums[world_index] += error_sum
 
 
+class _SourceWorld(NewtonStepExecutor):
+    """Keep original drive modes and limits separate from the fitting worlds."""
+
+    def __init__(self, config: ActuatorSysIdConfig) -> None:
+        sim = config.simulation
+        self.solver_type = sim.solver.type
+        adapter = get_solver_adapter(self.solver_type)
+        template = newton.ModelBuilder()
+        adapter.register_attributes(template)
+        template.add_usd(
+            source=str(Path(sim.usd_path).expanduser().resolve()), floating=False
+        )
+        builder = newton.ModelBuilder()
+        adapter.register_attributes(builder)
+        builder.replicate(template, copy_count=1)
+        adapter.prepare_builder(builder)
+        self.model = builder.finalize()
+        self.solver, self.solver_settings = adapter.create_solver(
+            self.model, sim.solver.settings
+        )
+        self.control = self.model.control()
+        super().__init__(
+            model=self.model,
+            solver=self.solver,
+            state=self.model.state(),
+            state_next=self.model.state(),
+            control=self.control,
+            contacts=adapter.step_contacts(self.model),
+        )
+
+    def capture_step_graph(self, *, dt: float, substeps: int) -> None:
+        self.capture_graph(dt=dt, substeps=substeps)
+
+
 class NewtonPopulationEvaluator(PopulationEvaluator):
     """Evaluate one candidate per replicated Newton world."""
 
@@ -73,12 +109,14 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         self,
         config: ActuatorSysIdConfig,
         parameter_space: ParameterSpace,
-        simulation_context: NewtonSimulationContext,
+        simulation_context: NewtonSimulationContext | _SourceWorld,
     ) -> None:
         self.config = config
         self.parameter_space = parameter_space
         self.joint_names = _joint_names(config)
-        self.num_envs = config.num_envs
+        self.num_envs = (
+            1 if isinstance(simulation_context, _SourceWorld) else config.num_envs
+        )
         self.physics_dt = 1.0 / config.simulation.physics_freq
         self.control_dt = 1.0 / config.simulation.control_freq
         dataset_dt = float(config.dataset.resampling.dt)
@@ -95,7 +133,10 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             _joint_delay_steps(config, self.control_dt),
             dtype=np.int64,
         )
-        self._initialize_simulation(simulation_context)
+        self._simulation_context = simulation_context
+        if not isinstance(simulation_context, _SourceWorld):
+            self._initialize_simulation(simulation_context)
+        self._initialize_model_arrays(simulation_context.model)
         self._initialize_score_buffers()
         self._simulation_context.capture_step_graph(
             dt=self.physics_dt * self.control_substeps,
@@ -104,7 +145,6 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
 
     def _initialize_simulation(self, context: NewtonSimulationContext) -> None:
         initial = self.parameter_space.decode(self.parameter_space.initial_normalized)
-        self._simulation_context = context
 
         def configure_template(template: newton.ModelBuilder) -> None:
             template_indices = _builder_joint_indices(template, self.joint_names)
@@ -118,7 +158,8 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             solver_type=solver.type,
             solver_settings=solver.settings,
         )
-        model = context.model
+
+    def _initialize_model_arrays(self, model: newton.Model) -> None:
         (
             self._joint_q_indices,
             self._joint_dof_indices,
@@ -232,6 +273,15 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         if not trajectories:
             raise ValueError("system identification requires trajectories")
         self._apply_population(population)
+        return self._score(trajectories)
+
+    def source_mse(self, trajectories: Sequence[Trajectory]) -> float:
+        source = NewtonPopulationEvaluator(
+            self.config, self.parameter_space, _SourceWorld(self.config)
+        )
+        return float(source._score(trajectories)[0])
+
+    def _score(self, trajectories: Sequence[Trajectory]) -> np.ndarray:
         self._score_sums.zero_()
         transition_count = sum(
             self._evaluate_trajectory(trajectory) for trajectory in trajectories

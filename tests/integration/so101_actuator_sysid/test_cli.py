@@ -90,6 +90,18 @@ def test_runs_actuator_sysid_config(
     assert all(
         (output_directory / artifact).is_file() for artifact in EXPECTED_ARTIFACTS
     )
+    assert "Calibration position error" in result.stderr
+    assert "Selected stage=cmaes" in result.stderr
+    with (output_directory / "stage_comparison.csv").open() as stream:
+        stages = list(csv.DictReader(stream))
+    source = stages.pop(0)
+    assert source["stage"] == "source" and source["selected"] == "False"
+    source_mse = usd_trajectory_mse(SOURCE_USD_PATH, config.dataset.source, config)
+    assert float(source["position_mse"]) == pytest.approx(
+        source_mse, rel=1e-4, abs=1e-7
+    )
+    assert [row["status"] for row in stages] == ["global fit", "disabled", "disabled"]
+    assert stages[1]["position_mse"] == stages[2]["position_mse"] == ""
     identified_stage = Usd.Stage.Open(str(output_directory / "identified.usda"))
     assert identified_stage is not None
     identified_joints = {

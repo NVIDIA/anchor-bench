@@ -5,12 +5,16 @@
 
 from __future__ import annotations
 
+import csv
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import newton
 import numpy as np
+import pandas as pd
 import pytest
 import warp as wp
+import yaml
 
 from anchor_bench.core.simulation import SimulationContext
 from anchor_bench.core.simulation.newton_stepper import NewtonStepExecutor
@@ -25,6 +29,7 @@ from anchor_bench.tasks.actuator_sys_id.parameter_space import create_parameter_
 from anchor_bench.tasks.actuator_sys_id.refinement import refine
 from anchor_bench.tasks.actuator_sys_id.simulation import NewtonPopulationEvaluator
 from anchor_bench.tasks.actuator_sys_id.usd import write_identified_usd_layer
+from tests.integration.cli_runner import CliResult
 from tests.integration.usd_trajectory import _NewtonTrajectoryRunner
 
 pytestmark = pytest.mark.integration
@@ -237,6 +242,60 @@ def _stiffness_config(scalar_asset: Path) -> ActuatorSysIdConfig:
         assert bound.initial is not None
         bound.lower = bound.upper = bound.initial
     return config
+
+
+def test_cli_runs_all_default_calibration_stages(
+    scalar_asset: Path,
+    tmp_path: Path,
+    run_cli: Callable[[Sequence[str]], CliResult],
+) -> None:
+    recording = tmp_path / "step.parquet"
+    pd.DataFrame(
+        [
+            {
+                "time_ns": i * 10_000_000,
+                "experiment": "step",
+                "field": field,
+                "value": value,
+            }
+            for i in range(12)
+            for field, value in (
+                ("slide/command_q", 0.5),
+                ("slide/actual_q", 0.5 if i else 0.0),
+            )
+        ]
+    ).to_parquet(recording, index=False)
+    config = _stiffness_config(scalar_asset).model_dump(mode="json")
+    config["num_envs"] = 6
+    del config["optimizer"]["refinement"]
+    config["dataset"]["source"] = str(recording)
+    path = tmp_path / "step.yaml"
+    path.write_text(yaml.safe_dump(config))
+    output = tmp_path / "run"
+    with wp.ScopedDevice("cpu"):
+        result = run_cli(["--config", str(path), "--output", str(output)])
+
+    assert result.exit_code == 0, result.stderr
+    assert "Selected stage=adaptive" in result.stderr
+    assert (output / ".completed").is_file()
+    with (output / "stage_comparison.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    source = rows.pop(0)
+    assert source["stage"] == "source" and source["selected"] == "False"
+    assert float(source["position_mse"]) == pytest.approx(0.25)
+    assert [row["stage"] for row in rows] == ["cmaes", "hybrid", "adaptive"]
+    assert [row["selected"] for row in rows] == ["False", "False", "True"]
+    baseline, fixed, adaptive = (float(row["position_mse"]) for row in rows)
+    assert baseline > fixed > adaptive
+    for row in rows:
+        folder = output / "stages" / row["stage"]
+        assert (folder / "identified.usda").is_file()
+        params = yaml.safe_load((folder / "best_params.yaml").read_text())
+        assert params["best_mse"] == float(row["position_mse"])
+    best = yaml.safe_load((output / "best_params.yaml").read_text())
+    assert best["best_mse"] == adaptive
+    assert best["parameters"]["slide"]["stiffness"] > 100
+    assert (output / "identified.usda").is_file()
 
 
 def test_newton_refinement_recovers_stiffness_above_initial_bound(

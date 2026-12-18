@@ -13,7 +13,10 @@ from anchor_bench.core.simulation.registry import create_simulation_context
 from anchor_bench.logging_utils import should_log_progress
 from anchor_bench.mlops import get_active_run
 from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
-from anchor_bench.tasks.actuator_sys_id.artifacts import write_artifacts
+from anchor_bench.tasks.actuator_sys_id.artifacts import (
+    write_artifacts,
+    write_stage_comparison,
+)
 from anchor_bench.tasks.actuator_sys_id.dataset import load_trajectories
 from anchor_bench.tasks.actuator_sys_id.model import GenerationRecord
 from anchor_bench.tasks.actuator_sys_id.objective import ActuatorSysIdObjective
@@ -49,6 +52,8 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
                 self.config.mlops.upload_dataset if self.config.mlops else False
             ),
         )
+        logger.info("Scoring the unmodified input model")
+        source_mse = evaluator.source_mse(trajectories)
         optimizer = create_optimizer(self.config, parameter_space)
         objective = ActuatorSysIdObjective(
             parameter_space,
@@ -94,6 +99,8 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
         best_parameters = parameter_space.decode(optimizer.best_candidate)
         best_mse = optimizer.best_score
         summary = evaluator.run_summary()
+        cmaes_parameters = best_parameters
+        rounds = []
         if refinement is not None:
             rounds = refine(
                 parameter_space,
@@ -114,6 +121,17 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
                         },
                         step=index,
                     )
+        summary.update(
+            write_stage_comparison(
+                output_directory,
+                cmaes_parameters,
+                optimizer.best_score,
+                rounds,
+                refinement,
+                evaluator.export_model,
+                source_mse=source_mse,
+            )
+        )
         write_artifacts(
             output_directory,
             best_parameters=best_parameters,

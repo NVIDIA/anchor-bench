@@ -27,6 +27,10 @@ class PopulationEvaluator(ABC):
         trajectories: Sequence[Trajectory],
     ) -> FloatArray: ...
 
+    def source_mse(self, trajectories: Sequence[Trajectory]) -> Optional[float]:
+        """Score the unmodified input model when supported by the simulator."""
+        return None
+
     def residuals(
         self,
         population: Sequence[Candidate],
