@@ -59,6 +59,10 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
 
         refinement = self.config.optimizer.refinement
         logger.info("Starting CMA-ES on %d calibration trajectories", len(trajectories))
+        if refinement is not None and refinement.adaptive_bounds is not None:
+            logger.info(
+                "Adaptive bounds enabled. Search limits may expand after fixed-bound refinement."
+            )
         while not optimizer.converged:
             step = optimizer.step(objective)
             history.append(

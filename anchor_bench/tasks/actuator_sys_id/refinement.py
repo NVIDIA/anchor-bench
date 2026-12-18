@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import StringIO
 from typing import Callable, Sequence
 
 import numpy as np
 
-from anchor_bench.schema.actuator_sys_id import RefinementConfig
+from anchor_bench.schema.actuator_sys_id import AdaptiveBoundsConfig, RefinementConfig
 from anchor_bench.tasks.actuator_sys_id.model import Candidate
 from anchor_bench.tasks.actuator_sys_id.optimizer import FloatArray
 from anchor_bench.tasks.actuator_sys_id.parameter_space import ParameterSpace
@@ -22,12 +22,45 @@ Residuals = Callable[[Sequence[Candidate]], FloatArray]
 
 
 @dataclass(frozen=True)
+class BoundChange:
+    joint: str
+    parameter: str
+    side: str
+    previous: float
+    proposed: float
+
+
+@dataclass(frozen=True)
 class RefinementRound:
+    changes: list[BoundChange]
     iterations: int
     trial_mse: float
     accepted: bool
     best_mse: float
     parameters: Candidate
+
+
+def _expand_bounds(
+    space: ParameterSpace, best: Candidate, policy: AdaptiveBoundsConfig
+) -> tuple[ParameterSpace, list[BoundChange]]:
+    """Expand only the active side of each free scalar, independently per joint."""
+    parameters = []
+    changes = []
+    for p in space.parameters:
+        value = best[p.joint][p.name]
+        span = p.upper - p.lower
+        tolerance = float(policy.tolerance) * span
+        lower, upper = p.lower, p.upper
+        if span > 0 and value - lower <= tolerance:
+            lower *= 1.0 - float(policy.fraction)
+            if lower < p.lower:
+                changes.append(BoundChange(p.joint, p.name, "lower", p.lower, lower))
+        elif span > 0 and upper - value <= tolerance:
+            upper *= 1.0 + float(policy.fraction)
+            if upper > p.upper:
+                changes.append(BoundChange(p.joint, p.name, "upper", p.upper, upper))
+        parameters.append(replace(p, lower=lower, upper=upper, initial=value))
+    return ParameterSpace(parameters), changes
 
 
 def _solve(
@@ -87,12 +120,47 @@ def refine(
     residuals: Residuals,
     config: RefinementConfig,
 ) -> list[RefinementRound]:
-    """Retain the lower calibration error after a bounded least-squares pass."""
+    """Refit within the original box first, then retry at active bounds."""
     if np.array_equal(space.lower, space.upper):
         return []
-    logger.info("Starting hybrid refinement with fixed bounds")
-    trial, mse, iterations = _solve(space, best, residuals, config)
-    accepted = mse < best_mse
-    if accepted:
-        best, best_mse = trial, mse
-    return [RefinementRound(iterations, mse, accepted, best_mse, best)]
+    policy = config.adaptive_bounds
+    rounds = []
+    changes: list[BoundChange] = []
+    for index in range(1 + (policy.max_rounds if policy else 0)):
+        if index and policy:
+            space, changes = _expand_bounds(space, best, policy)
+            if not changes:
+                break
+        if changes:
+            logger.info(
+                "Starting adaptive retry %d with %d bound changes", index, len(changes)
+            )
+            for change in changes:
+                logger.info(
+                    "%s %s %s bound %g -> %g",
+                    change.joint,
+                    change.parameter,
+                    change.side,
+                    change.previous,
+                    change.proposed,
+                )
+        else:
+            logger.info("Starting hybrid refinement with fixed bounds")
+        trial, mse, iterations = _solve(space, best, residuals, config)
+        accepted = mse < best_mse
+        if accepted:
+            best, best_mse = trial, mse
+        rounds.append(
+            RefinementRound(changes, iterations, mse, accepted, best_mse, best)
+        )
+        logger.info(
+            "Least-squares round=%d expanded_bounds=%d accepted=%s best_mse=%g",
+            index,
+            len(changes),
+            accepted,
+            best_mse,
+        )
+        # An optimum at the original boundary can still improve outside it.
+        if index and not accepted:
+            break
+    return rounds

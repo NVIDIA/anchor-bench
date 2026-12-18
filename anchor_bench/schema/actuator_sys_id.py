@@ -31,10 +31,19 @@ PositiveNumber: TypeAlias = Annotated[JsonNumber, Field(gt=0.0)]
 NonNegativeNumber: TypeAlias = Annotated[JsonNumber, Field(ge=0.0)]
 
 
+class AdaptiveBoundsConfig(StrictBaseModel):
+    max_rounds: Annotated[StrictInt, Field(ge=1, le=8)] = 2
+    tolerance: Annotated[JsonNumber, Field(ge=0.0, lt=0.5)] = 0.01
+    fraction: Annotated[JsonNumber, Field(gt=0.0, le=1.0)] = 0.5
+
+
 class RefinementConfig(StrictBaseModel):
     max_iterations: PositiveInteger = 15
     finite_difference_step: Annotated[JsonNumber, Field(gt=0.0, le=0.5)] = 0.01
     step_tolerance: PositiveNumber = 0.00025
+    adaptive_bounds: Optional[AdaptiveBoundsConfig] = Field(
+        default_factory=AdaptiveBoundsConfig
+    )
 
 
 class CmaesOptimizerConfig(StrictBaseModel):

@@ -15,9 +15,14 @@ import warp as wp
 from anchor_bench.core.simulation import SimulationContext
 from anchor_bench.core.simulation.newton_stepper import NewtonStepExecutor
 from anchor_bench.core.simulation.registry import create_simulation_context
-from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
+from anchor_bench.schema.actuator_sys_id import (
+    ActuatorSysIdConfig,
+    AdaptiveBoundsConfig,
+    RefinementConfig,
+)
 from anchor_bench.tasks.actuator_sys_id.model import Candidate, Trajectory
 from anchor_bench.tasks.actuator_sys_id.parameter_space import create_parameter_space
+from anchor_bench.tasks.actuator_sys_id.refinement import refine
 from anchor_bench.tasks.actuator_sys_id.simulation import NewtonPopulationEvaluator
 from anchor_bench.tasks.actuator_sys_id.usd import write_identified_usd_layer
 from tests.integration.usd_trajectory import _NewtonTrajectoryRunner
@@ -218,6 +223,50 @@ def test_refinement_residuals_match_scores_across_batches(scalar_asset: Path) ->
     assert np.all(residuals[:9] > 0)
     assert np.all(residuals[9:] < 0)
     np.testing.assert_allclose(np.mean(residuals**2, axis=0), expected, rtol=1e-6)
+
+
+def _stiffness_config(scalar_asset: Path) -> ActuatorSysIdConfig:
+    config = _config(scalar_asset)
+    group = config.joint_parameters[0]
+    for bound in (
+        group.parameters.armature,
+        group.parameters.dry_friction,
+        group.parameters.viscous_friction,
+        group.controller.damping,
+    ):
+        assert bound.initial is not None
+        bound.lower = bound.upper = bound.initial
+    return config
+
+
+def test_newton_refinement_recovers_stiffness_above_initial_bound(
+    scalar_asset: Path,
+) -> None:
+    config = _stiffness_config(scalar_asset)
+    space = create_parameter_space(config)
+    start = space.decode(space.initial_normalized)
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        command = _trajectory(0.5, 0.0, samples=40)
+        motion = evaluator.residuals([_candidate(stiffness=125.0)], [command])
+        episode = Trajectory(
+            "reference",
+            ["slide"],
+            command.commanded_position,
+            np.vstack(([0.0], motion)),
+        )
+        initial_mse = float(evaluator.evaluate([start, start], [episode])[0])
+        rounds = refine(
+            space,
+            start,
+            initial_mse,
+            lambda batch: evaluator.residuals(batch, [episode]),
+            RefinementConfig(adaptive_bounds=AdaptiveBoundsConfig()),
+        )
+    assert len(rounds) == 2
+    assert rounds[0].parameters["slide"]["stiffness"] == pytest.approx(100)
+    assert rounds[1].parameters["slide"]["stiffness"] == pytest.approx(125, abs=0.1)
+    assert rounds[1].best_mse < rounds[0].best_mse < initial_mse
 
 
 def test_native_mujoco_repeated_trajectory_reset_is_deterministic(
