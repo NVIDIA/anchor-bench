@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from anchor_bench.core.simulation.registry import create_simulation_context
+from anchor_bench.errors import AnchorBenchError
 from anchor_bench.logging_utils import should_log_progress
 from anchor_bench.mlops import get_active_run
 from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
@@ -31,7 +32,23 @@ logger = logging.getLogger(__name__)
 class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
     """Fit actuator parameters by replaying recorded commands in simulation."""
 
+    def validate_output_preflight(
+        self, output: Path, *, force: bool = False, resume: bool = False
+    ) -> None:
+        super().validate_output_preflight(output, force=force, resume=resume)
+        source = Path(self.config.simulation.usd_path).expanduser().resolve()
+        for folder in ("", "stages/cmaes", "stages/hybrid", "stages/adaptive"):
+            target = output / folder / "identified.usda"
+            if target.resolve() == source or (
+                target.is_file() and source.is_file() and target.samefile(source)
+            ):
+                raise AnchorBenchError(
+                    f"Run output {target} conflicts with the source USD. "
+                    "Choose a different --output directory."
+                )
+
     def run(self, output_directory: Path) -> Path:
+        self.validate_output_preflight(output_directory)
         mlops_run = get_active_run()
         joint_names = [
             joint for group in self.config.joint_parameters for joint in group.names

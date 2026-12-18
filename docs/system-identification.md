@@ -3,7 +3,8 @@
 The `actuator_sys_id` task fits actuator and PD-controller parameters by
 replaying recorded joint commands across a CMA-ES population of replicated
 Newton worlds. The objective minimizes position mean squared error against the
-recorded state.
+recorded state. By default, bounded least squares refines the CMA-ES fit
+and can expand the configured bounds.
 
 Newton's simulation components are included in the default Anchor Bench
 installation.
@@ -12,7 +13,6 @@ The Newton dependency is pinned to revision
 [`1e5036c48ec92d44782dfe0f448dc25d64984b58`](https://github.com/skulkar22/newton/commit/1e5036c48ec92d44782dfe0f448dc25d64984b58)
 of the `dev/rigid-vbd-integration` branch in `skulkar22/newton`. Installing
 Anchor Bench resolves that exact revision rather than the moving branch head.
-The current sysID configuration continues to use MuJoCo.
 
 ## Run the included example
 
@@ -57,6 +57,11 @@ optimizer:
   sigma: 0.5
   max_iterations: 100
   epsilon: 0.001
+  refinement:
+    max_iterations: 15
+    finite_difference_step: 0.01
+    step_tolerance: 0.00025
+    adaptive_bounds: {tolerance: 0.01, fraction: 0.5, max_rounds: 2}
 
 simulation:
   type: newton
@@ -128,6 +133,27 @@ converted to Warp's determinism enum; `null` uses Warp's current default.
 
 See [Dataset loading](datasets.md) for the Parquet contract and alias behavior.
 
+## Comparing the three calibration stages
+
+The CLI first scores the input USD or USDA with its original drives and limits
+on the same recordings. This reference is independent of the configured
+initial values and cannot replace the fitted export.
+
+The CLI then shows CMA-ES, fixed-bound refinement and adaptive retries. Each stage
+starts from the best fit so far. Only a lower calibration MSE replaces it.
+Skipped stages have empty scores. Use separate recordings to evaluate the
+exported models.
+
+The example shows the refinement defaults. Under `optimizer`, set
+`refinement: null` for CMA-ES alone or `refinement: {adaptive_bounds: null}`
+to keep the original bounds. Refinement stores a residual per scored joint
+sample and candidate. The finite-difference step scales with each interval.
+
+By default, a fit within 1% of an edge halves the lower limit or raises the
+upper limit by 50% for that parameter and joint. Zero lower limits, fixed
+parameters and controller clamps stay unchanged. Retries stop after two
+rounds, when no edge can move or when a retry fails to improve the fit.
+
 ## Run a custom task
 
 ```bash
@@ -148,6 +174,8 @@ and asks it for an evaluator. To support another simulator:
 
 1. Subclass `SimulationContext` and override `create_sysid_evaluator()` to
    return a `PopulationEvaluator` that scores candidates in that simulator.
+   Implement `residuals()` for the refinement stages, returning signed
+   position errors with one column per candidate.
 2. Optionally override `PopulationEvaluator.export_model()` to write the fitted
    model; the default writes nothing.
 3. Optionally override `PopulationEvaluator.run_summary()` to add fields to
@@ -163,8 +191,10 @@ run writes:
 | Artifact | Contents |
 | --- | --- |
 | `best_params.yaml` | Best candidate, position MSE, and result schema metadata. |
-| `optimization_log.csv` | Best and population-mean MSE for each generation. |
-| `run_summary.yaml` | Timestamp, best MSE, metric name, and generation count. |
+| `stage_comparison.csv` | Input model and fit scores (position MSE and RMSE), status and selection. |
+| `stages/{cmaes,hybrid,adaptive}/` | Each completed stage's `best_params.yaml` and Newton `identified.usda`. |
+| `optimization_log.csv` | Best and population-mean MSE for each CMA-ES generation. |
+| `run_summary.yaml` | Best MSE, generation count, stage scores, bound changes and selected stage. |
 | `run_summary.yaml` `solver` | Solver type and requested constructor settings, including adapter defaults. Explicit `null` remains `null`; resolved USD/model values are not recorded. |
 | `identified.usda` | USD layer containing the fitted actuator opinions (Newton). |
 

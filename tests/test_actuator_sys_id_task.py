@@ -13,7 +13,8 @@ import pytest
 import yaml
 
 from anchor_bench.core.simulation.newton_solvers import get_solver_adapter
-from anchor_bench.errors import DatasetAlignmentError
+from anchor_bench.core.task_runner import TaskRunner
+from anchor_bench.errors import AnchorBenchError, DatasetAlignmentError
 from anchor_bench.mlops import MLOpsRun, bind_active_run
 from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
 from anchor_bench.tasks.actuator_sys_id import task as task_module
@@ -244,6 +245,48 @@ def test_load_trajectories_rejects_an_episode_without_a_transition(
 
     with pytest.raises(DatasetAlignmentError, match="at least two aligned samples"):
         load_trajectories(_config(tmp_path).dataset, joint_names=["hip"])
+
+
+@pytest.mark.parametrize(
+    "folder", [".", "stages/cmaes", "stages/hybrid", "stages/adaptive"]
+)
+def test_force_preserves_input_model_and_previous_run(tmp_path, folder):
+    output = tmp_path / "output"
+    source = output / folder / "identified.usda"
+    source.parent.mkdir(parents=True)
+    source.write_text("previous model")
+    (output / ".completed").touch()
+    (output / "config.yaml").write_text("previous config")
+    (output / "stage_comparison.csv").write_text("previous scores")
+    config = _config(tmp_path)
+    config.simulation.usd_path = str(source)
+    config.optimizer.refinement = None
+    path = tmp_path / "rerun.yaml"
+    path.write_text(yaml.safe_dump(config.model_dump(mode="json")))
+
+    with pytest.raises(AnchorBenchError, match="source USD"):
+        TaskRunner().run(str(path), output=output, force=True)
+
+    assert source.read_text() == "previous model"
+    assert (output / ".completed").is_file()
+    assert (output / "config.yaml").read_text() == "previous config"
+    assert (output / "stage_comparison.csv").read_text() == "previous scores"
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_preflight_rejects_alias_of_source_model(tmp_path, link):
+    config = _config(tmp_path)
+    source = tmp_path / "robot.usd"
+    source.touch()
+    task = ActuatorSysIdTask(config)
+    task.validate_output_preflight(tmp_path)
+    destination = tmp_path / "identified.usda"
+    if link == "symlink":
+        destination.symlink_to(source)
+    else:
+        destination.hardlink_to(source)
+    with pytest.raises(AnchorBenchError, match="source USD"):
+        task.validate_output_preflight(tmp_path)
 
 
 def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
