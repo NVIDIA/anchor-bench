@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+noise_nm: 0.10
+friction_speed_rad_s: 0.02
+target: 1.0
+tolerances:
+  stiffness: 1.0
+  damping: 0.15
+  dry_friction: 0.05
+  viscous_friction: 0.15
+  armature: 0.05

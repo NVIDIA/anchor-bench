@@ -12,6 +12,7 @@ otherwise.
   and understand completion markers.
 
 ## Task guides
+- [SO101 motion profiling](motion-profiler.md) selects calibration recordings using Fisher information.
 
 - [Trajectory generation](trajectory.md): configure hold, transition, sine, and
   chirp pieces. A complete configuration is available in

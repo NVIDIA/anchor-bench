@@ -51,7 +51,7 @@ def resolve_output_folder(
 
     if output_folder is None:
         output_root = output_root or resolve_repo_root() / "output"
-        output_folder = Path(output_root).expanduser() / _hash_name(config)
+        output_folder = Path(output_root).expanduser() / config_hash(config)
     else:
         output_folder = Path(output_folder).expanduser()
     return output_folder
@@ -63,7 +63,8 @@ def resolve_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _hash_name(config: BaseModel) -> str:
+def config_hash(config: BaseModel) -> str:
+    """Return the eight-character SHA-256 prefix used for run directories."""
     content = config.model_dump_json().encode()
     return hashlib.sha256(content).hexdigest()[:8]
 
