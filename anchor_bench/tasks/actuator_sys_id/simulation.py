@@ -453,18 +453,25 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             )
         if not trajectories:
             raise ValueError("system identification requires trajectories")
-        steps = [self._trajectory_steps(trajectory) for trajectory in trajectories]
         # Trajectory owns read-only position arrays. Retain the objects as well
         # as their identities so IDs cannot be recycled while batches are cached.
         cached = self._cached_trajectories
         if len(cached) != len(trajectories) or any(
             previous is not current for previous, current in zip(cached, trajectories)
         ):
+            replay = [(t, self._trajectory_steps(t)) for t in trajectories]
+            if 1 < self.trajectory_slots < len(replay):
+                # Each batch runs for its longest trajectory. Group similar
+                # lengths and leave the shortest for any partial final batch.
+                replay.sort(key=lambda pair: pair[1], reverse=True)
+            self._replay_trajectories, self._replay_steps = zip(*replay)
             self._cached_trajectories = tuple(trajectories)
             self._batch_cache = {}
             self._uploaded_batch = None
-        if max(steps) > self._commands.shape[1]:
-            self._allocate_trajectory_buffers(max(steps))
+        trajectories, steps = self._replay_trajectories, self._replay_steps
+        capacity = max(steps)
+        if capacity > self._commands.shape[1]:
+            self._allocate_trajectory_buffers(capacity)
         if self._step_graph_pending:
             self._capture_step_graph()
         self._apply_population(population)

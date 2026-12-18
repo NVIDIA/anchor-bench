@@ -104,6 +104,11 @@ memory use, while reducing parallelism. Equal-length trajectories can benefit
 from replaying together through better GPU utilization. Batching preserves the
 same objective.
 
+When trajectories span multiple batches with more than one slot, the evaluator
+groups them longest first and preserves input order among equal lengths. This
+leaves the shortest trajectories in any partial final batch. The evaluator
+reuses this order across generations until the trajectory sequence changes.
+
 Each batch steps all allocated worlds until its longest trajectory ends. A
 shorter trajectory holds its last command and stops contributing to the score
 once it ends; score masks do not remove its physics work. Unused slots in a

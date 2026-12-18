@@ -455,7 +455,7 @@ def test_newton_evaluator_weights_episode_mse_by_transition_count(monkeypatch):
     scores = evaluator.evaluate([{}, {}], episodes)
 
     # Three trajectories over two slots: a full batch, then a partial one.
-    assert batches == [["short", "long"], ["odd"]]
+    assert batches == [["odd", "long"], ["short"]]
     np.testing.assert_allclose(scores, [6.0 / 6.0, 12.0 / 6.0])
 
 
@@ -905,6 +905,29 @@ def _cache_trajectory(name, count, value):
     )
 
 
+def test_replay_groups_equal_lengths_stably_and_refreshes_on_reorder(monkeypatch):
+    evaluator, _ = _cache_evaluator(monkeypatch)
+    short = _cache_trajectory("short", 2, 1.0)
+    first = _cache_trajectory("first", 6, 2.0)
+    second = _cache_trajectory("second", 6, 3.0)
+    episodes = [short, first, second]
+    batches = []
+    prepare = evaluator._prepare_batch
+
+    def record(batch, steps):
+        batches.append([(t.experiment, n) for t, n in zip(batch, steps)])
+        return prepare(batch, steps)
+
+    monkeypatch.setattr(evaluator, "_prepare_batch", record)
+    for _ in range(2):
+        np.testing.assert_allclose(evaluator.evaluate([{}], episodes), [66.0 / 11.0])
+    assert batches == [[("first", 6), ("second", 6)], [("short", 2)]]
+    assert episodes[0] is short
+    episodes[1], episodes[2] = second, first
+    np.testing.assert_allclose(evaluator.evaluate([{}], episodes), [66.0 / 11.0])
+    assert batches[2:] == [[("second", 6), ("first", 6)], [("short", 2)]]
+
+
 def test_replay_host_cache_retains_only_used_slot_prefixes(monkeypatch):
     evaluator, _ = _cache_evaluator(monkeypatch, capacity=100)
     episodes = [
@@ -919,8 +942,8 @@ def test_replay_host_cache_retains_only_used_slot_prefixes(monkeypatch):
     batches = list(evaluator._batch_cache.values())
     # No host storage is sized from the device's 100-step capacity, or from
     # another slot's longer trajectory.
-    assert [array.shape for array in batches[0].commands] == [(3, 1), (6, 1)]
-    assert [array.shape for array in batches[0].measured] == [(3, 1), (6, 1)]
+    assert [array.shape for array in batches[0].commands] == [(6, 1), (3, 1)]
+    assert [array.shape for array in batches[0].measured] == [(6, 1), (3, 1)]
     assert [array.shape for array in batches[1].commands] == [(2, 1), (2, 1)]
     assert sum(array.nbytes for array in batches[0].commands) == 36
     assert sum(array.nbytes for array in batches[0].measured) == 72
@@ -948,7 +971,7 @@ def test_replay_uploads_only_used_prefixes_without_changing_buffers(monkeypatch)
     for _ in range(2):
         np.testing.assert_allclose(evaluator.evaluate([{}], episodes), [69.0 / 8.0])
 
-    assert upload_sizes == [3, 3, 6, 6, 2, 2, 2, 2] * 2
+    assert upload_sizes == [6, 6, 3, 3, 2, 2, 2, 2] * 2
     assert evaluator._commands is commands
     assert evaluator._measured is measured
     assert captures == []

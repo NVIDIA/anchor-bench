@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+from unittest.mock import Mock
 
 import newton
 import numpy as np
@@ -429,7 +430,11 @@ def test_parallel_trajectories_match_one_at_a_time(
                 return prepare(batch, steps)
 
             monkeypatch.setattr(evaluator, "_prepare_batch", record_prepare)
+            step = Mock(wraps=evaluator._step_control_interval)
+            monkeypatch.setattr(evaluator, "_step_control_interval", step)
             scores[name] = evaluator.evaluate(population, episodes).copy()
+            # 24, 12, 30 transitions split into [30, 24] and [12] with two slots.
+            assert step.call_count == {1: 66, 2: 42, None: 30}[size]
             executor = evaluator._simulation_context._step_executor
             first_graph = executor._graph
             first_commands = evaluator._commands
