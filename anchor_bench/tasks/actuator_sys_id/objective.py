@@ -27,6 +27,16 @@ class PopulationEvaluator(ABC):
         trajectories: Sequence[Trajectory],
     ) -> FloatArray: ...
 
+    def residuals(
+        self,
+        population: Sequence[Candidate],
+        trajectories: Sequence[Trajectory],
+    ) -> FloatArray:
+        """Return signed position errors, with one column per candidate."""
+        raise NotImplementedError(
+            "this simulator does not support least-squares refinement"
+        )
+
     def export_model(self, best: Candidate, output_dir: Path) -> Optional[Path]:
         """Write the fitted simulator model, if the simulator supports it."""
         return None

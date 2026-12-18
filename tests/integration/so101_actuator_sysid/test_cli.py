@@ -51,6 +51,8 @@ def test_runs_actuator_sysid_config(
     """Identify SO-101 and evaluate held-out data from the training revision."""
 
     raw_config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    # Check the original CMA-ES export against the last generation in isolation.
+    raw_config["optimizer"]["refinement"] = None
     raw_config["optimizer"]["max_iterations"] = 2
     raw_config["num_envs"] = 6
     smoke_config_path = tmp_path / "so101.yaml"

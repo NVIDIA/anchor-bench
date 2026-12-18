@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import asdict
 from pathlib import Path
 
 from anchor_bench.core.simulation.registry import create_simulation_context
@@ -18,6 +19,7 @@ from anchor_bench.tasks.actuator_sys_id.model import GenerationRecord
 from anchor_bench.tasks.actuator_sys_id.objective import ActuatorSysIdObjective
 from anchor_bench.tasks.actuator_sys_id.optimizer import create_optimizer
 from anchor_bench.tasks.actuator_sys_id.parameter_space import create_parameter_space
+from anchor_bench.tasks.actuator_sys_id.refinement import refine
 from anchor_bench.tasks.base_task import BaseTask
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,8 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
         )
         history: list[GenerationRecord] = []
 
+        refinement = self.config.optimizer.refinement
+        logger.info("Starting CMA-ES on %d calibration trajectories", len(trajectories))
         while not optimizer.converged:
             step = optimizer.step(objective)
             history.append(
@@ -84,15 +88,37 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
             )
 
         best_parameters = parameter_space.decode(optimizer.best_candidate)
+        best_mse = optimizer.best_score
+        summary = evaluator.run_summary()
+        if refinement is not None:
+            rounds = refine(
+                parameter_space,
+                best_parameters,
+                best_mse,
+                lambda population: evaluator.residuals(population, trajectories),
+                refinement,
+            )
+            summary["cmaes_best_mse"] = best_mse
+            summary["refinement"] = [asdict(row) for row in rounds]
+            for index, row in enumerate(rounds, start=len(history)):
+                best_parameters, best_mse = row.parameters, row.best_mse
+                if mlops_run is not None:
+                    mlops_run.log_metrics(
+                        {
+                            "optimization/best_mse": best_mse,
+                            "refinement/trial_mse": row.trial_mse,
+                        },
+                        step=index,
+                    )
         write_artifacts(
             output_directory,
             best_parameters=best_parameters,
-            best_mse=optimizer.best_score,
+            best_mse=best_mse,
             history=history,
             identified_usd_path=evaluator.export_model(
                 best_parameters, output_directory
             ),
-            summary_fields=evaluator.run_summary(),
+            summary_fields=summary,
         )
         # Upload only after every SysID output file is finalized. TaskRunner
         # separately owns the completion marker and tracked-run status.
@@ -105,7 +131,7 @@ class ActuatorSysIdTask(BaseTask[ActuatorSysIdConfig]):
         logger.info(
             "Wrote system-identification artifacts output=%s best_mse=%g",
             output_directory,
-            optimizer.best_score,
+            best_mse,
         )
         return output_directory
 

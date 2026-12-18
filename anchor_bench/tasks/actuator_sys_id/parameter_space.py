@@ -85,7 +85,11 @@ class ParameterSpace:
             raise ValueError("optimizer candidates must be finite")
         if np.any(values < -1.0) or np.any(values > 1.0):
             raise ValueError("optimizer candidates must lie within [-1, 1]")
-        return self.lower + ((values + 1.0) / 2.0) * (self.upper - self.lower)
+        physical = self.lower + ((values + 1.0) / 2.0) * (self.upper - self.lower)
+        # Preserve exact endpoints when re-normalizing the next refinement pass.
+        return np.where(
+            values == 1.0, self.upper, np.clip(physical, self.lower, self.upper)
+        )
 
     def decode(self, normalized: np.ndarray) -> Candidate:
         physical = self.denormalize(normalized)

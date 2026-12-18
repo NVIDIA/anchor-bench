@@ -31,11 +31,18 @@ PositiveNumber: TypeAlias = Annotated[JsonNumber, Field(gt=0.0)]
 NonNegativeNumber: TypeAlias = Annotated[JsonNumber, Field(ge=0.0)]
 
 
+class RefinementConfig(StrictBaseModel):
+    max_iterations: PositiveInteger = 15
+    finite_difference_step: Annotated[JsonNumber, Field(gt=0.0, le=0.5)] = 0.01
+    step_tolerance: PositiveNumber = 0.00025
+
+
 class CmaesOptimizerConfig(StrictBaseModel):
     type: Literal["python-cmaes"]
     sigma: PositiveNumber
     max_iterations: PositiveInteger
     epsilon: PositiveNumber
+    refinement: Optional[RefinementConfig] = Field(default_factory=RefinementConfig)
 
 
 class ControllerClamps(StrictBaseModel):

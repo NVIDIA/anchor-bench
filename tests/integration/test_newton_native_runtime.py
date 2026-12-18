@@ -201,6 +201,25 @@ def test_native_mujoco_candidate_updates_change_each_world_response(
     )
 
 
+def test_refinement_residuals_match_scores_across_batches(scalar_asset: Path) -> None:
+    config = _config(scalar_asset, delay_ms=20, buffer_time=0.02)
+    episodes = [_trajectory(0.6, 0.0, samples=12), _trajectory(-0.2, 0.1, samples=7)]
+    candidates = [_candidate(stiffness=k) for k in (10.0, 50.0, 90.0)]
+    with wp.ScopedDevice("cpu"):
+        evaluator = _evaluator(config)
+        expected = np.concatenate(
+            [
+                evaluator.evaluate(candidates[:2], episodes).copy(),
+                evaluator.evaluate(candidates[1:], episodes)[1:].copy(),
+            ]
+        )
+        residuals = evaluator.residuals(candidates, episodes)
+    assert residuals.shape == (9 + 4, 3)
+    assert np.all(residuals[:9] > 0)
+    assert np.all(residuals[9:] < 0)
+    np.testing.assert_allclose(np.mean(residuals**2, axis=0), expected, rtol=1e-6)
+
+
 def test_native_mujoco_repeated_trajectory_reset_is_deterministic(
     scalar_asset: Path,
 ) -> None:

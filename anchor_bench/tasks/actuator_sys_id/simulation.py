@@ -242,6 +242,43 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             raise RuntimeError("Newton produced non-finite position error")
         return scores
 
+    def residuals(
+        self,
+        population: Sequence[Candidate],
+        trajectories: Sequence[Trajectory],
+    ) -> np.ndarray:
+        """Replay the same scored transitions as evaluate, preserving signed errors."""
+        if not population or not trajectories:
+            raise ValueError("position residuals require candidates and trajectories")
+        lengths = [
+            len(t.measured_position) - 1 - self.buffer_steps for t in trajectories
+        ]
+        if min(lengths) <= 0:
+            raise ValueError(
+                "each trajectory must have a scored transition after the buffer"
+            )
+        joints = len(self.joint_names)
+        result = np.empty((sum(lengths) * joints, len(population)), dtype=np.float64)
+        for start in range(0, len(population), self.num_envs):
+            batch = list(population[start : start + self.num_envs])
+            width = len(batch)
+            self._apply_population(batch + [batch[-1]] * (self.num_envs - width))
+            offset = 0
+            for trajectory, length in zip(trajectories, lengths):
+                positions = wp.empty(
+                    length * self._base_q.size, dtype=float, device=self._device
+                )
+                self._evaluate_trajectory(trajectory, positions)
+                simulated = positions.numpy().reshape(length, -1)[
+                    :, self._joint_q_indices[:width]
+                ]
+                measured = trajectory.measured_position[1 + self.buffer_steps :]
+                errors = simulated.transpose(0, 2, 1) - measured[:, :, None]
+                end = offset + length * joints
+                result[offset:end, start : start + width] = errors.reshape(-1, width)
+                offset = end
+        return result
+
     def run_summary(self) -> Dict[str, JsonValue]:
         context = self._simulation_context
         return {
@@ -287,7 +324,9 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         )
         self._simulation_context.solver.notify_model_changed(flags)
 
-    def _evaluate_trajectory(self, trajectory: Trajectory) -> int:
+    def _evaluate_trajectory(
+        self, trajectory: Trajectory, positions: wp.array | None = None
+    ) -> int:
         if trajectory.joint_names != self.joint_names:
             raise ValueError("trajectory joints do not match the Newton evaluator")
         if trajectory.measured_position.shape[0] < 2:
@@ -320,8 +359,20 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         for sample_index in range(measured_positions.shape[0]):
             self._set_targets(delayed_commands[sample_index])
             self._step_control_interval()
-            if sample_index >= self.buffer_steps:
+            if sample_index < self.buffer_steps:
+                continue
+            if positions is None:
                 self._launch_position_error(measured_positions_device, sample_index)
+            else:
+                joint_q = self._simulation_context.state.joint_q
+                if joint_q is None:
+                    raise RuntimeError("Newton state does not expose joint positions")
+                wp.copy(
+                    positions,
+                    joint_q,
+                    dest_offset=(sample_index - self.buffer_steps) * joint_q.size,
+                    count=joint_q.size,
+                )
         return measured_positions.shape[0] - self.buffer_steps
 
     def _launch_position_error(

@@ -245,6 +245,7 @@ def test_load_trajectories_rejects_an_episode_without_a_transition(
 
 def test_task_runs_optimization_and_writes_artifacts(tmp_path, monkeypatch):
     config = _config(tmp_path)
+    config.optimizer.refinement = None
     trajectory = Trajectory(
         experiment="wave",
         joint_names=["hip"],
