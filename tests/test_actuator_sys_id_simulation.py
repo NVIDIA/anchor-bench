@@ -13,7 +13,7 @@ import pytest
 import warp as wp
 
 from anchor_bench.core.simulation.newton import NewtonSimulationContext
-from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig
+from anchor_bench.schema.actuator_sys_id import ActuatorSysIdConfig, Bound
 from anchor_bench.tasks.actuator_sys_id import simulation as simulation_module
 from anchor_bench.tasks.actuator_sys_id import usd as usd_module
 from anchor_bench.tasks.actuator_sys_id.model import Candidate, Trajectory
@@ -153,6 +153,100 @@ def test_builder_joint_mapping_handles_final_joint_without_end_sentinel():
     )
 
     assert _builder_joint_indices(builder, ["hip"]) == {"hip": (0, 0)}
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+@pytest.mark.parametrize(
+    ("joint_type", "articulated"),
+    [("prismatic", True), ("prismatic", False), ("revolute", False)],
+)
+@pytest.mark.parametrize(
+    "armature_bounds",
+    [
+        {"lower": 0.0, "upper": 0.1, "initial": 0.0},
+        {"lower": 0.1, "upper": 0.1},
+    ],
+    ids=["initial-zero", "pinned-nonzero"],
+)
+def test_sparse_vbd_rejects_unsupported_armature_bounds(
+    tmp_path, solve, joint_type, articulated, armature_bounds
+):
+    # Checking only the initial candidate misses an ineffective fitted parameter.
+    config = _config(tmp_path)
+    config.simulation.solver.type = "vbd"
+    config.simulation.solver.settings = {"rigid_articulation_solve": solve}
+    config.joint_parameters[0].parameters.armature = Bound.model_validate(
+        armature_bounds
+    )
+    builder = _scalar_template(joint_type, articulated)
+    evaluator = _template_evaluator(config)
+
+    with pytest.raises(
+        ValueError,
+        match=r"joint_parameters\[0\]\.parameters\.armature.*hip.*revolute.*articulation",
+    ):
+        evaluator._configure_template(
+            builder,
+            _builder_joint_indices(builder, ["hip"]),
+            evaluator.parameter_space.decode(
+                evaluator.parameter_space.initial_normalized
+            ),
+        )
+
+
+@pytest.mark.parametrize("solve", ["block_sparse_joints", "block_sparse_levels"])
+@pytest.mark.parametrize(
+    ("joint_type", "articulated", "armature"),
+    [
+        ("revolute", True, 0.1),
+        ("revolute", True, 0.0),
+        ("revolute", False, 0.0),
+        ("prismatic", True, 0.0),
+        ("prismatic", False, 0.0),
+    ],
+)
+def test_sparse_vbd_preserves_supported_or_zero_armature(
+    tmp_path, solve, joint_type, articulated, armature
+):
+    config = _config(tmp_path)
+    config.simulation.solver.type = "vbd"
+    config.simulation.solver.settings = {"rigid_articulation_solve": solve}
+    bounds = config.joint_parameters[0].parameters.armature
+    bounds.lower = bounds.upper = armature
+    builder = _scalar_template(joint_type, articulated)
+    evaluator = _template_evaluator(config)
+
+    evaluator._configure_template(
+        builder,
+        _builder_joint_indices(builder, ["hip"]),
+        evaluator.parameter_space.decode(evaluator.parameter_space.initial_normalized),
+    )
+
+    assert builder.joint_armature == [armature]
+    assert builder.joint_target_ke == [15.0]
+
+
+def _scalar_template(joint_type, articulated):
+    builder = newton.ModelBuilder()
+    body = builder.add_link(mass=1.0)
+    add_joint = (
+        builder.add_joint_revolute
+        if joint_type == "revolute"
+        else builder.add_joint_prismatic
+    )
+    joint = add_joint(-1, body, label="/robot/hip")
+    if articulated:
+        builder.add_articulation([joint])
+    return builder
+
+
+def _template_evaluator(config):
+    evaluator = NewtonPopulationEvaluator.__new__(NewtonPopulationEvaluator)
+    evaluator.config = config
+    evaluator.joint_names = ["hip"]
+    evaluator._group_by_joint = {"hip": config.joint_parameters[0]}
+    evaluator.parameter_space = create_parameter_space(config)
+    return evaluator
 
 
 def test_actuator_config_rejects_dataset_timestep_mismatch(tmp_path):
@@ -385,7 +479,10 @@ def test_position_error_kernel_accumulates_all_worlds_and_samples():
     np.testing.assert_allclose(score_sums.numpy(), [0.0, 4.0])
 
 
-def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch):
+@pytest.mark.parametrize("owns_pipeline", [False, True])
+def test_newton_evaluator_restores_measured_pose_after_solver_reset(
+    monkeypatch, owns_pipeline
+):
     class FakeArray:
         def __init__(self, values):
             self.values = np.asarray(values, dtype=np.float32)
@@ -399,6 +496,7 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
     class FakeSolver:
         def __init__(self):
             self.reset_states = []
+            self.collision_pipeline: SimpleNamespace | None = None
 
         def reset(self, state):
             self.reset_states.append(state)
@@ -414,6 +512,13 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
         joint_qd=FakeArray([0.0, 0.0]),
     )
     solver = FakeSolver()
+    matching_resets = []
+    solver.collision_pipeline = (
+        SimpleNamespace(reset_contact_matching=lambda: matching_resets.append(True))
+        if owns_pipeline
+        else None
+    )
+
     target_velocity = FakeArray([7.0, -4.0])
     context = SimpleNamespace(
         control=SimpleNamespace(joint_target_qd=target_velocity),
@@ -440,6 +545,7 @@ def test_newton_evaluator_restores_measured_pose_after_solver_reset(monkeypatch)
 
     np.testing.assert_array_equal(target_velocity.values, [0.0, 0.0])
     assert solver.reset_states == [state]
+    assert matching_resets == ([True] if owns_pipeline else [])
     assert fk_calls == [
         (context.model, state.joint_q, state.joint_qd, state),
         (context.model, state_next.joint_q, state_next.joint_qd, state_next),

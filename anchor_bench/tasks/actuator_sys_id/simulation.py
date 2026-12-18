@@ -133,6 +133,8 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
             solver_settings=solver.settings,
         )
         model = context.model
+        # Reused contexts skip the template callback, but bounds may have changed.
+        self._validate_vbd_armature(model)
         (
             self._joint_q_indices,
             self._joint_dof_indices,
@@ -251,12 +253,60 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         )
         return (self.config.type, joint_configuration)
 
+    def _validate_vbd_armature(
+        self, source: newton.ModelBuilder | newton.Model
+    ) -> None:
+        solver = self.config.simulation.solver
+        if solver.type != "vbd" or solver.settings.get(
+            "rigid_articulation_solve"
+        ) not in (
+            "block_sparse_joints",
+            "block_sparse_levels",
+        ):
+            return
+        if isinstance(source, newton.ModelBuilder):
+            labels = source.joint_label
+            joint_types = source.joint_type
+            articulations = source.joint_articulation
+        else:
+            if (
+                source.joint_type is None
+                or source.joint_articulation is None
+                or source.joint_world is None
+            ):
+                raise RuntimeError(
+                    "Newton model does not expose joint support metadata"
+                )
+            # Worlds are identical replicas; select one to keep label matching unique.
+            indices = np.flatnonzero(source.joint_world.numpy() == 0)
+            labels = [source.joint_label[index] for index in indices]
+            joint_types = source.joint_type.numpy()[indices]
+            articulations = source.joint_articulation.numpy()[indices]
+        for group_index, group in enumerate(self.config.joint_parameters):
+            armature = group.parameters.armature
+            if armature.lower == 0 and armature.upper == 0:
+                continue
+            for joint in group.names:
+                joint_index = _matching_label(labels, joint)
+                if (
+                    joint_types[joint_index] != newton.JointType.REVOLUTE
+                    or articulations[joint_index] < 0
+                ):
+                    raise ValueError(
+                        f"joint_parameters[{group_index}].parameters.armature "
+                        f"for joint {joint!r} ({labels[joint_index]!r}): "
+                        "VBD sparse solves support nonzero armature only for "
+                        "revolute joints inside an articulation; pin both "
+                        "armature bounds to zero."
+                    )
+
     def _configure_template(
         self,
         template: newton.ModelBuilder,
         indices: Dict[str, Tuple[int, int]],
         initial: Candidate,
     ) -> None:
+        self._validate_vbd_armature(template)
         position_mode = int(newton.JointTargetMode.POSITION)
         effort_mode = int(newton.JointTargetMode.EFFORT)
         for joint in self.joint_names:
@@ -426,6 +476,12 @@ class NewtonPopulationEvaluator(PopulationEvaluator):
         joint_qd[self._joint_dof_indices] = 0.0
         context = self._simulation_context
         context.solver.reset(context.state)
+        # Solver reset clears numeric history; the owned pipeline separately
+        # retains contact correspondence across discontinuous episode poses.
+        pipeline = getattr(context.solver, "collision_pipeline", None)
+        if pipeline is not None:
+            pipeline.reset_contact_matching()
+
         # DrivePD reads target velocity while the native drive assumes zero.
         # Discard source-USD target velocities for the same PD law in both paths.
         if context.control.joint_target_qd is not None:

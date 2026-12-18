@@ -96,7 +96,7 @@ population contains at least two environments; `num_envs` defaults to 64.
 objective while still replaying its commands, allowing the simulated state to
 settle without advancing it ahead of the measurements.
 
-`simulation.solver.type` selects the Newton solver (`warp_mujoco`).
+`simulation.solver.type` selects the Newton solver (`warp_mujoco` or `vbd`).
 `simulation.solver.settings` is passed to that solver's constructor. For
 `warp_mujoco`, omitted `integrator` and `solver` settings use `implicitfast`
 and `newton`, preserving the previous sysID behavior even when the USD authors
@@ -150,6 +150,22 @@ change the fitted PD law.
 The bias calculation reuses scratch buffers and the response's forward
 kinematics through the pinned Newton internals. Check this integration when
 updating Newton. Devices without Warp memory pools use eager external stepping.
+
+VBD's native joint drive enforces neither `joint_effort_limit` nor
+`joint_velocity_limit`. Configuration validation warns for each VBD/native
+joint group because its configured effort and velocity clamps are ignored.
+Use `controller.implementation: external_implicit` to clamp effort on VBD;
+velocity limits remain unapplied.
+
+`examples/system_identification/so101_vbd.yaml` fits the SO-101 with VBD and
+`external_implicit` actuators. It sets `rigid_articulation_solve:
+block_sparse_joints`: VBD's default per-body solve diverges on this articulated
+arm and ignores revolute armature, which the coupled articulation solve
+simulates. Both sparse modes support armature only for revolute joints inside
+articulations. During USD template preparation, the runtime rejects nonzero
+armature bounds for prismatic or non-articulated joints before loading or
+tracking datasets. Pin both armature bounds to zero for these joints; setting
+only the initial value to zero still permits unsupported fitted values.
 
 See [Dataset loading](datasets.md) for the Parquet contract and alias behavior.
 
